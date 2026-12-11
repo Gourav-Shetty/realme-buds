@@ -538,25 +538,34 @@ class BudsController:
             self.log("RX", f"[Battery Query] {resp.hex(' ').upper()}", resp)
 
     def _parse_battery_packet(self, data: bytes) -> None:
+        # Official layout (realme Link CommandUtil.d + BatteryInfo):
+        #   AA | varint len | flags | reserved | cmd 06 01 | transfer | len(2) |
+        #   status | count | count * (device type, level byte)
+        # Device type: 1 = left, 2 = right, 3 = case.
+        # Level byte: bit 7 = charging, low 7 bits = percent.
         for i in range(len(data) - 8):
             if data[i] == 0xAA and data[i + 4] == 0x06 and (data[i + 5] & 0x7F) == 0x01:
                 if i + 10 >= len(data):
                     break
-                count = data[i + 10]
+                if data[i + 9] != 0x00:
+                    continue  # status != 0: the buds rejected the query
+                count = min(data[i + 10], 8)
                 left, right, case = None, None, None
                 pos = i + 11
                 for _ in range(count):
                     if pos + 1 >= len(data):
                         break
                     dev_id = data[pos]
-                    pct = data[pos + 1]
+                    pct = data[pos + 1] & 0x7F  # strip the charging flag
+                    pos += 2
+                    if pct > 100:
+                        continue  # nonsense even after masking
                     if dev_id == 0x01:
                         left = pct
                     elif dev_id == 0x02:
                         right = pct
                     elif dev_id == 0x03:
                         case = pct
-                    pos += 2
 
                 if left is not None or right is not None or case is not None:
                     self._battery_left = left

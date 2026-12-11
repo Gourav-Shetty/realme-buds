@@ -400,12 +400,18 @@ class RealmeBudsApp(ctk.CTk):
         self.last_action_lbl.pack(anchor="w", pady=(2, 0))
 
         # Right: Connection Status Badge
+        # Fixed size, contents left-aligned: its text changes ("Disconnected"
+        # -> "Connected (COM4)") used to resize the pill and shift the whole
+        # header line sideways.
         self.status_badge = ctk.CTkFrame(
             top_frame,
             fg_color="#E5EAF0",
             corner_radius=15,
+            width=156,
+            height=36,
         )
         self.status_badge.pack(side="right", padx=(10, 0))
+        self.status_badge.pack_propagate(False)
 
         self.status_dot = ctk.CTkLabel(
             self.status_badge,
@@ -424,7 +430,12 @@ class RealmeBudsApp(ctk.CTk):
         self.status_text.pack(side="left", padx=(0, 11), pady=4)
 
     def _build_busy_bar(self):
-        """Indeterminate progress strip shown while a command is in flight."""
+        """Indeterminate progress strip shown while a command is in flight.
+
+        Always packed (idle colour = track colour) so the space is permanently
+        reserved: packing/unpacking it here used to shift every widget below
+        the header by ~12px on every command.
+        """
         self.busy_bar = ctk.CTkProgressBar(
             self.header_box,
             height=4,
@@ -432,10 +443,9 @@ class RealmeBudsApp(ctk.CTk):
             indeterminate_speed=1.4,
             corner_radius=2,
             fg_color="#E4E9EF",
-            progress_color=COLOR_PRIMARY_BTN,
+            progress_color="#E4E9EF",  # idle: blends into the track
         )
-        # Deliberately not packed until a command is in flight (it lives in
-        # header_box, so it always appears directly below the title row).
+        self.busy_bar.pack(fill="x", pady=(0, 8))
 
     def _build_hero_section(self):
         hero_box = ctk.CTkFrame(self.main_container, fg_color="transparent")
@@ -500,6 +510,7 @@ class RealmeBudsApp(ctk.CTk):
         val_lbl = ctk.CTkLabel(
             text_col, text="--", font=ui_font(14, "bold"),
             text_color=COLOR_TEXT_MUTED, anchor="w",
+            width=46,  # fixed: keeps pill widths stable across polls (85% vs 9% vs --)
         )
         val_lbl.pack(anchor="w")
 
@@ -586,6 +597,7 @@ class RealmeBudsApp(ctk.CTk):
                 text_color=COLOR_TEXT_SECONDARY,
                 justify="center",
                 cursor="hand2",
+                width=115,  # fixed: bold/normal weight changes must not resize the tile
             )
             text_lbl.pack(padx=4, pady=(0, 10))
 
@@ -643,11 +655,14 @@ class RealmeBudsApp(ctk.CTk):
         right_col.pack(side="right", padx=(12, 0))
 
         # Confirmed state text (On / Off / Unknown / pending)
+        # Fixed width so switching between "Unknown" and "On" never resizes
+        # the right column of the card.
         self.game_state_lbl = ctk.CTkLabel(
             right_col,
             text="Unknown",
             font=ui_font(12, "bold"),
             text_color=COLOR_TEXT_MUTED,
+            width=58,
             anchor="e",
         )
         self.game_state_lbl.pack(anchor="e")
@@ -1127,7 +1142,7 @@ class RealmeBudsApp(ctk.CTk):
             self._busy_token += 1
             token = self._busy_token
             try:
-                self.busy_bar.pack(fill="x", pady=(0, 8))
+                self.busy_bar.configure(progress_color=COLOR_PRIMARY_BTN)
                 self.busy_bar.start()
             except Exception:
                 pass
@@ -1143,7 +1158,7 @@ class RealmeBudsApp(ctk.CTk):
             self._busy_token += 1
             try:
                 self.busy_bar.stop()
-                self.busy_bar.pack_forget()
+                self.busy_bar.configure(progress_color="#E4E9EF")
             except Exception:
                 pass
             self.game_switch.configure(state="normal")
@@ -1372,7 +1387,12 @@ class RealmeBudsApp(ctk.CTk):
             color = COLOR_TEXT_SECONDARY
         else:
             color = COLOR_TEXT_MUTED
-        configure_changed(self.last_action_lbl, text=f"{stamp} · {text}", text_color=color)
+        line = f"{stamp} · {text}"
+        # Bounded width: an unbounded line could grow past the status badge
+        # and push the header sideways on narrow windows.
+        if len(line) > 46:
+            line = line[:45] + "…"
+        configure_changed(self.last_action_lbl, text=line, text_color=color)
 
     # ============================================================
     # ACTIVITY LOG (BATCHED + CAPPED)

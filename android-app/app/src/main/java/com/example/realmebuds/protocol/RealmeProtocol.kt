@@ -207,6 +207,8 @@ object RealmeProtocol {
         for (i in 0 until data.size - 8) {
             if (data[i] == 0xAA.toByte() && data[i + 4] == 0x06.toByte() && (data[i + 5].toInt() and 0x7F) == 0x01) {
                 if (i + 10 >= data.size) break
+                // Status byte (payload[0]) must be 0; anything else is a failed query.
+                if (data[i + 9] != 0.toByte()) continue
                 // Read the count unsigned (a stray high bit must not go negative)
                 // and cap it to the plausible number of (id, pct) pairs.
                 val count = (data[i + 10].toInt() and 0xFF).coerceAtMost(8)
@@ -217,9 +219,10 @@ object RealmeProtocol {
                 for (d in 0 until count) {
                     if (pos + 1 >= data.size) break
                     val devId = data[pos].toInt() and 0xFF
-                    val pct = data[pos + 1].toInt() and 0xFF
+                    // Bit 7 = charging flag, low 7 bits = percent (official BatteryInfo).
+                    val pct = data[pos + 1].toInt() and 0x7F
                     pos += 2
-                    // Reject nonsense percentages (> 100) instead of showing them.
+                    // Values above 100 in the low bits are still nonsense.
                     if (pct > 100) continue
                     when (devId) {
                         0x01 -> left = pct
