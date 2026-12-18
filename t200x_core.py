@@ -7,6 +7,7 @@ import re
 import time
 import queue
 import threading
+from dataclasses import dataclass
 from typing import Optional, Callable, Dict, Any, List, Tuple
 import serial
 import serial.tools.list_ports
@@ -150,7 +151,10 @@ def parse_tl_frames(data: bytes) -> List[Tuple[int, int, bytes]]:
         transfer_id = data[inner + 2]
         payload_len = int.from_bytes(data[inner + 3:inner + 5], "little")
         end = inner + 5 + payload_len
-        if end > len(data):
+        # The TL payload must fit inside its own wrapper frame; a frame whose
+        # wrapper length disagrees with its TL length is skipped rather than
+        # swallowing bytes from the next frame.
+        if end > j + frame_length:
             i += 1
             continue
 
@@ -165,6 +169,77 @@ def find_response(data: bytes, command: int, transfer_id: int) -> Optional[bytes
         if frame_command == command and frame_transfer_id == transfer_id:
             return payload
     return None
+
+
+# ============================================================
+# BATTERY STATUS
+# ============================================================
+
+@dataclass
+class BatteryStatus:
+    """Per-device battery levels; None means the device was not reported."""
+    left: Optional[int]
+    right: Optional[int]
+    case: Optional[int]
+    charging_left: bool = False
+    charging_right: bool = False
+    charging_case: bool = False
+
+
+def parse_battery(data: bytes) -> Optional[BatteryStatus]:
+    """
+    Parse the first battery report in raw serial bytes.
+
+    Official layout (realme Link CommandUtil.d + BatteryInfo):
+        AA | varint len | flags | reserved | cmd 06 01 | transfer | len(2) |
+        status | count | count * (device type, level byte)
+    Device type: 1 = left, 2 = right, 3 = case.
+    Level byte: bit 7 = charging, low 7 bits = percent.
+
+    Returns None when no battery frame is present. A device whose masked
+    percentage is implausible (> 100) stays None, as does one not listed;
+    the charging flags are recorded per device.
+    """
+    for i in range(len(data) - 8):
+        if data[i] == 0xAA and data[i + 4] == 0x06 and (data[i + 5] & 0x7F) == 0x01:
+            if i + 10 >= len(data):
+                break
+            if data[i + 9] != 0x00:
+                continue  # status != 0: the buds rejected the query
+            count = min(data[i + 10], 8)
+            status = BatteryStatus(None, None, None)
+            pos = i + 11
+            for _ in range(count):
+                if pos + 1 >= len(data):
+                    break
+                dev_id = data[pos]
+                raw = data[pos + 1]
+                pos += 2
+                pct = raw & 0x7F  # strip the charging flag
+                if pct > 100:
+                    continue  # nonsense even after masking
+                charging = bool(raw & 0x80)
+                if dev_id == 0x01:
+                    status.left, status.charging_left = pct, charging
+                elif dev_id == 0x02:
+                    status.right, status.charging_right = pct, charging
+                elif dev_id == 0x03:
+                    status.case, status.charging_case = pct, charging
+            return status
+    return None
+
+
+def merge_battery(current: Optional[BatteryStatus], update: BatteryStatus) -> BatteryStatus:
+    """Per device: take the update's value/flag when it reported one, else keep the current one."""
+    old = current or BatteryStatus(None, None, None)
+    return BatteryStatus(
+        left=update.left if update.left is not None else old.left,
+        right=update.right if update.right is not None else old.right,
+        case=update.case if update.case is not None else old.case,
+        charging_left=update.charging_left if update.left is not None else old.charging_left,
+        charging_right=update.charging_right if update.right is not None else old.charging_right,
+        charging_case=update.charging_case if update.case is not None else old.charging_case,
+    )
 
 
 # ============================================================
@@ -256,6 +331,7 @@ class BudsController:
 
         self._game_mode: Optional[bool] = None
         self._anc_mode: Optional[str] = None
+        self._battery_status: Optional[BatteryStatus] = None
         self._battery_left: Optional[int] = None
         self._battery_right: Optional[int] = None
         self._battery_case: Optional[int] = None
@@ -266,7 +342,7 @@ class BudsController:
         # Callbacks (assigned by GUI)
         self.on_connection_change: Optional[Callable[[bool, str, Optional[str]], None]] = None
         self.on_state_change: Optional[Callable[[Optional[bool], Optional[str]], None]] = None
-        self.on_battery_change: Optional[Callable[[Optional[int], Optional[int], Optional[int]], None]] = None
+        self.on_battery_change: Optional[Callable[[Optional[int], Optional[int], Optional[int], bool, bool, bool], None]] = None
         self.on_packet_log: Optional[Callable[[str, str, Optional[bytes]], None]] = None
         # Result of every user command: (action, ok, detail).
         # action is "GAME_MODE" or "ANC_MODE"; ok is False when the device did
@@ -628,41 +704,21 @@ class BudsController:
             self.log("WARN", "[Battery Query] response did not match request")
 
     def _parse_battery_packet(self, data: bytes) -> None:
-        # Official layout (realme Link CommandUtil.d + BatteryInfo):
-        #   AA | varint len | flags | reserved | cmd 06 01 | transfer | len(2) |
-        #   status | count | count * (device type, level byte)
-        # Device type: 1 = left, 2 = right, 3 = case.
-        # Level byte: bit 7 = charging, low 7 bits = percent.
-        for i in range(len(data) - 8):
-            if data[i] == 0xAA and data[i + 4] == 0x06 and (data[i + 5] & 0x7F) == 0x01:
-                if i + 10 >= len(data):
-                    break
-                if data[i + 9] != 0x00:
-                    continue  # status != 0: the buds rejected the query
-                count = min(data[i + 10], 8)
-                left, right, case = None, None, None
-                pos = i + 11
-                for _ in range(count):
-                    if pos + 1 >= len(data):
-                        break
-                    dev_id = data[pos]
-                    pct = data[pos + 1] & 0x7F  # strip the charging flag
-                    pos += 2
-                    if pct > 100:
-                        continue  # nonsense even after masking
-                    if dev_id == 0x01:
-                        left = pct
-                    elif dev_id == 0x02:
-                        right = pct
-                    elif dev_id == 0x03:
-                        case = pct
+        update = parse_battery(data)
+        if update is None:
+            return
 
-                if left is not None or right is not None or case is not None:
-                    self._battery_left = left
-                    self._battery_right = right
-                    self._battery_case = case
-                    self.log("INFO", f"Live Battery update: L={left}%, R={right}%, Case={case}%")
-                    if self.on_battery_change:
-                        self.on_battery_change(left, right, case)
-                break
+        # Partial frames keep the last good values (and each device's own
+        # charging flag) instead of blanking the others.
+        self._battery_status = merge_battery(self._battery_status, update)
+        status = self._battery_status
+        self._battery_left = status.left
+        self._battery_right = status.right
+        self._battery_case = status.case
+        self.log("INFO", f"Live Battery update: L={status.left}%, R={status.right}%, Case={status.case}%")
+        if self.on_battery_change:
+            self.on_battery_change(
+                status.left, status.right, status.case,
+                status.charging_left, status.charging_right, status.charging_case,
+            )
 

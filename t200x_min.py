@@ -73,7 +73,7 @@ class App(tk.Tk):
 
         self.core.on_connection_change = lambda c, p, e: self.events.put(("conn", c, p, e))
         self.core.on_state_change = lambda g, a: self.events.put(("state", g, a))
-        self.core.on_battery_change = lambda l, r, c: self.events.put(("battery", l, r, c))
+        self.core.on_battery_change = lambda l, r, c, cl, cr, cc: self.events.put(("battery", l, r, c, cl, cr, cc))
         self.core.on_command_result = lambda a, ok, d: self.events.put(("result", a, ok, d))
 
         self._build()
@@ -120,13 +120,22 @@ class App(tk.Tk):
 
         # ------------------------------------------------------------- battery
         self.battery_labels: dict[str, tk.Label] = {}
+        self.battery_dots: dict[str, tk.Label] = {}
+        self.charging = {"left": False, "right": False, "case": False}
         battery = tk.Frame(self.root_frame, bg=BG)
         battery.grid(row=2, column=0, sticky="w", pady=(14, 0))
         for i, (key, caption) in enumerate([("left", "Left"), ("right", "Right"), ("case", "Case")]):
             label = tk.Label(battery, text="--", bg=BG, fg=FG, font=(DOT, 34))
             label.grid(row=0, column=i * 2, padx=(0 if i == 0 else 26, 0))
             self.battery_labels[key] = label
-            self._caption(battery, caption).grid(row=1, column=i * 2, sticky="w")
+            # Caption plus a red charging dot in the caption's Segoe UI font
+            # (Doto may lack the glyph).
+            caption_row = tk.Frame(battery, bg=BG)
+            caption_row.grid(row=1, column=i * 2, sticky="w")
+            self._caption(caption_row, caption).grid(row=0, column=0)
+            dot = tk.Label(caption_row, text="", bg=BG, fg=RED, font=("Segoe UI", 8))
+            dot.grid(row=0, column=1, padx=(4, 0))
+            self.battery_dots[key] = dot
         tk.Button(
             battery, text="↻", command=self.core.query_battery,
             bg=BG, fg=MUTED, activebackground=BG, activeforeground=FG, bd=0,
@@ -228,8 +237,14 @@ class App(tk.Tk):
             if anc:
                 self._paint_anc(anc)
         elif kind == "battery":
-            for key, value in zip(("left", "right", "case"), data):
+            left, right, case, charging_left, charging_right, charging_case = data
+            for key, value in zip(("left", "right", "case"), (left, right, case)):
                 self.battery_labels[key]["text"] = "--" if value is None else str(value)
+            for key, charging in zip(
+                ("left", "right", "case"), (charging_left, charging_right, charging_case)
+            ):
+                self.charging[key] = charging
+                self.battery_dots[key]["text"] = "•" if charging else ""
         elif kind == "result":
             action, ok, detail = data
             if not ok:
