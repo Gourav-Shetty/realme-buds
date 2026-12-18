@@ -229,7 +229,7 @@ class RealmeProtocolTest {
     }
 
     @Test
-    fun parseBatteryResponse_masksChargingFlag() {
+    fun parseBatteryResponse_surfacesChargingFlag() {
         // Bit 7 set means "charging"; the level is the low 7 bits.
         val frame = byteArrayOf(
             0xAA.toByte(), 0x0E, 0x00, 0x00,
@@ -243,7 +243,7 @@ class RealmeProtocolTest {
             0x03, (0x80 or 55).toByte()  // case 55% while charging
         )
         assertEquals(
-            RealmeProtocol.BatteryStatus(90, 12, 55),
+            RealmeProtocol.BatteryStatus(90, 12, 55, chargingLeft = true, chargingRight = true, chargingCase = true),
             RealmeProtocol.parseBatteryResponse(frame)
         )
     }
@@ -292,5 +292,34 @@ class RealmeProtocolTest {
                 )
             )
         )
+    }
+
+    // ----------------------------------------------------------- response matching
+
+    @Test
+    fun findResponse_matchesCommandAndTransferId() {
+        val pkt = RealmeProtocol.makePacket(0x8106, 7, byteArrayOf(0))
+        assertArrayEquals(byteArrayOf(0), RealmeProtocol.findResponse(pkt, 0x8106, 7))
+        assertNull(RealmeProtocol.findResponse(pkt, 0x8106, 8))
+        assertNull(RealmeProtocol.findResponse(pkt, 0x0106, 7))
+    }
+
+    @Test
+    fun findResponse_findsFrameAfterNoiseAndWrapsId() {
+        val other = RealmeProtocol.makePacket(0x8103, 5, byteArrayOf(1))
+        val pkt = RealmeProtocol.makePacket(0x8106, 0, byteArrayOf(2))
+        assertArrayEquals(byteArrayOf(2), RealmeProtocol.findResponse(other + pkt, 0x8106, 0))
+    }
+
+    // ------------------------------------------------------------- battery merging
+
+    @Test
+    fun batteryState_mergesPerDevice() {
+        val old = RealmeProtocol.BatteryState(80, 70, 50, false, false, true)
+        val new = old.mergedWith(RealmeProtocol.BatteryStatus(null, 65, null))
+        assertEquals(80, new.left)
+        assertEquals(65, new.right)
+        assertEquals(50, new.case)
+        assertEquals(true, new.chargingCase)
     }
 }

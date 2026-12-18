@@ -1,4 +1,4 @@
-# 📖 Instructions for realme Buds Controller (Windows & Android)
+# 📖 Instructions for realme Buds Controller 1.4.0 (Windows & Android)
 
 Step-by-step instructions for running the realme Buds Controller on **Windows** and **Android**.
 
@@ -20,66 +20,68 @@ Step-by-step instructions for running the realme Buds Controller on **Windows** 
 
 ### 2. Run the Application
 1. Double-click **`Realme_Buds_T200x.exe`**.
-2. The app scans for Bluetooth serial ports, sorts them numerically, and shows each port's description in the dropdown — so you can tell the buds' port apart from other COM ports.
+2. The app scans for Bluetooth serial ports in the background and shows each port with its description in the dropdown, so you can tell the buds' port apart from other COM ports.
 3. The last port you used is pre-selected (saved in `config.json`).
 
 ### 3. Connect
-1. Pick your port from the dropdown (use the 🔄 button to re-scan) and click **Connect**.
-2. Or tick **Auto-connect on launch** so the app connects automatically every time you start it.
-3. Watch the **status badge** in the top bar:
+1. Pick your port and click **CONNECT** (it reads **DISCONNECT** while connected).
+2. The status line at the bottom reports each step with a timestamp; errors show in red.
 
-   | Badge | Meaning |
-   | :--- | :--- |
-   | 🟢 **Connected (COMx)** | Live connection on that port — controls are enabled. |
-   | ⚪ **Connecting...** | Handshake in progress, wait a moment. |
-   | 🔴 **Disconnected** | Not connected — check the port, or that the buds are awake. |
+### 4. Noise Control
+Click **NOISE CANCELLING**, **TRANSPARENCY** or **NORMAL**:
 
-### 4. Noise Control — Three Tiles
-Click any of the three circular tiles:
-
-| Tile | What it does |
+| Button | What it does |
 | :--- | :--- |
-| 🔇 **Noise cancellation** | ANC on — blocks ambient background noise. |
-| ⚪ **Off** | Normal mode — standard playback, no active filtering. |
-| 👂 **Transparency** | Passes surrounding voices and ambient sound through. |
+| **NOISE CANCELLING** | ANC on — blocks ambient background noise. |
+| **TRANSPARENCY** | Passes surrounding voices and ambient sound through. |
+| **NORMAL** | Standard playback, no active filtering. |
 
-- The selected tile gets a **highlighted (active) icon** and a bold label; hover shows which tile you're about to press.
-- A **busy lock** prevents double-clicks from firing while a command is still in flight — wait for the tile to settle before clicking again.
-- If you're not connected, the app reminds you instead of sending anything.
+The active mode is highlighted in white. Controls are disabled while disconnected and while a command is in flight, so a double-click can't send twice.
 
-> There is no "ANC Alternate" tile in the GUI — the GUI offers exactly these three modes. The undocumented 4th value (`0x04`) is only available in the optional CLI (see below).
+> There is no "ANC Alternate" button — the app offers exactly these three modes. The undocumented 4th value (`0x04`) is only available in the optional CLI (see below).
 
-### 5. Game Mode Switch
-- Flip the **Game mode** switch for super-low audio latency (great for gaming and video sync).
-- The switch shows the **confirmed device state** — if the buds don't acknowledge the command, the switch snaps back rather than lying to you.
+### 5. Game Mode
+Click **GAME MODE OFF/ON**; it turns red when ON. The button shows the **confirmed** device state: if the buds don't acknowledge the command, it snaps back rather than lying to you.
 
-### 6. Reading the Battery Pills
-Three pills show live telemetry for **L** (left bud), **R** (right bud), and **Case**:
+> The buds don't report their current ANC or game-mode state, so both controls stay neutral after connecting until you set them.
 
-| Color | Level |
+### 6. Battery
+Three large numbers with **LEFT**, **RIGHT** and **CASE** captions:
+
+- `--` means that device hasn't reported since you connected (the case only reports while it has something to share).
+- A red dot next to a caption means that device is **charging**.
+- Battery is polled automatically every ~8 seconds while connected; click **↻** to request a fresh reading.
+- A partial report only updates the devices it mentions — the others keep their last good value.
+
+### 7. Activity Log
+- Click **ACTIVITY LOG ▾** to expand the protocol monitor: raw `TX` and `RX` hex traffic with timestamps, colour-coded by direction/type.
+- The log is capped at 200 lines; **CLEAR** empties it.
+- Click **ACTIVITY LOG ▴** to collapse it again; the state is remembered.
+
+### 8. Tray, Notifications & Auto-Reconnect
+- The app keeps a tray icon with **Show**, **Reconnect** and **Quit**.
+- A balloon notification appears when a device drops below **20%** (once per device, re-armed after it recovers to 25%).
+- **Reconnect** retries for up to 60 s with a 5 → 30 s backoff, then gives up with a notification.
+- The window's close button quits the app unless `close_to_tray` is enabled (see below).
+
+### 9. `config.json`
+Settings live in `config.json` next to the exe:
+
+| Key | Effect |
 | :--- | :--- |
-| 🟢 **Green** | 50% and above |
-| 🟡 **Amber** | 20% – 49% |
-| 🔴 **Red** | Below 20% |
-| ⚪ **`--`** | No value reported (the case shows `--` when it reports 0) |
+| `last_port` | Last used COM port (written by the app). |
+| `show_logs` | Activity log expanded (written by the app). |
+| `auto_connect` | Reconnect to the remembered port on launch. |
+| `close_to_tray` | The close button hides to the tray instead of quitting. |
 
-Battery is polled automatically every ~8 seconds while connected.
+Edit it while the app is closed. A missing or corrupt file falls back to defaults, and unknown keys are kept.
 
-### 7. The "Last Action" Line
-A status line under the controls records your most recent action together with a **timestamp** (e.g. the time the Transparency command was sent), so you always know what was sent and when.
-
-### 8. Opening the Activity Log
-- Click **Activity Log ▼** at the bottom to expand the **Protocol Activity Monitor**.
-- It shows the raw `TX` (sent) and `RX` (received) hex traffic, color-coded by direction/type, with timestamps.
-- The log is size-capped so it can't slow the app down; click **Clear** to empty it.
-- Click **Activity Log ▲** to collapse it again.
-
-### 9. Optional: Command-Line Controller
+### 10. Optional: Command-Line Controller
 For scripting or protocol debugging there's a plain-text menu version:
 
 1. Double-click **`run_t200x_controller.bat`** (or run `python t200x_controller.py`).
-2. It opens the configured COM port and shows a numbered menu: Game Mode ON/OFF, Transparency, Noise Cancelling, Normal Mode — plus a 4th **"ANC Alternate"** option that the GUI does not expose.
-3. Each action prints the exact `TX` and `RX` bytes, so you can see the protocol in action.
+2. It opens the configured COM port and shows a numbered menu: Game Mode ON/OFF, Transparency, Noise Cancelling, Normal Mode — plus a 4th **"ANC Alternate"** option the app does not expose.
+3. Each action prints the exact `TX` and `RX` bytes.
 4. Press `0` to exit.
 
 > The CLI uses the COM port configured at the top of `t200x_controller.py` — edit it if your buds aren't on that port.
@@ -89,88 +91,77 @@ For scripting or protocol debugging there's a plain-text menu version:
 ## 🤖 Android Instructions
 
 ### Prerequisites
-- **OS**: Android 7.0 (Nougat, API 24) up to Android 15 / 16 (targetSdk 36)
+- **OS**: Android 7.0 (Nougat, API 24) up to Android 16 (targetSdk 36)
 - **Bluetooth**: Turned on, with your earbuds paired
-- **File**: `Realme_Buds_Controller.apk`
+- **File**: `Realme_Buds_Controller_min.apk`
 - **App name**: **RealmeBuds**
 
 ### 1. Transfer & Install
-1. Copy **`Realme_Buds_Controller.apk`** to your phone (download it directly, or send it via USB/cloud).
+1. Copy **`Realme_Buds_Controller_min.apk`** to your phone (download it directly, or send it via USB/cloud).
 2. Tap the APK in your file manager and tap **Install**.
 3. If prompted, allow installation from **unknown sources** for your file manager/browser.
 
 ### 2. Grant Permissions
-The app asks for Bluetooth permissions on first launch — the prompt differs by Android version:
+The app asks for its permissions on first launch — the prompt differs by Android version:
 
 | Android version | What's requested | Why |
 | :--- | :--- | :--- |
 | **Android 12+** (API 31+) | **Bluetooth** (`Nearby devices`) — `BLUETOOTH_CONNECT` + `BLUETOOTH_SCAN` | The modern runtime Bluetooth permissions. |
-| **Android 7 – 11** (API 24–30) | **Location** + legacy Bluetooth (`BLUETOOTH`, `BLUETOOTH_ADMIN`) | Older Android requires location access for Bluetooth scanning, even though the app never uses your location. |
+| **Android 7–11** (API 24–30) | **Location** + legacy Bluetooth (`BLUETOOTH`, `BLUETOOTH_ADMIN`) | Older Android requires location access for Bluetooth scanning, even though the app never uses your location. |
+| **Android 13+** | also **Notifications** | Low-battery alerts; declining only disables the notification. |
 
-Tap **Allow**. If you tapped *Don't allow*, enable it manually later under **Settings → Apps → RealmeBuds → Permissions → Bluetooth / Nearby devices**.
+Tap **Allow**. If you tapped *Don't allow*, enable it later under **Settings → Apps → RealmeBuds → Permissions**. A missing Bluetooth permission shows an explanation with an **OPEN SETTINGS** button, and the app re-checks when you come back.
 
 ### 3. Pair Your Earbuds
 1. Open your phone's **Bluetooth settings**.
 2. Put the buds in pairing mode and pair them as usual.
 
-### 4. Open the App & Select Your Device
+### 4. Open the App & Choose Your Device
 1. Launch **RealmeBuds** from your app drawer.
-2. Tap the **⋮ menu** in the top bar → **Select Device**.
-3. Your paired earbuds appear in the picker — tap one to select it.
-   - If a device is missing, tap **Refresh**, or pair it first in system settings.
+2. Your paired earbuds are listed under the device heading (**CHOOSE A DEVICE**, or **PAIRED DEVICES** while connected) — tap one to select it (● marks the selection).
+3. If a device is missing, pair it in system settings first, then reopen the app.
 
 ### 5. Connect
-- Tap **Connect** in the ⋮ menu (it reads **Disconnect** when already connected).
-- The header shows **Connected ●** in green when the session is live.
-- Connection problems appear as an **error banner** instead of a silent failure.
+- Tap **CONNECT**. While the socket is negotiating the app shows a spinner and the button reads **CANCEL**; once connected it reads **DISCONNECT**.
+- The header shows the connected device's name, or `connecting...` / `offline`.
+- Connection problems appear as an error below the button with a **DISMISS** action instead of a silent failure.
+- Your last connected device is remembered: on the next launch, while the app is open, it is retried for up to 60 s with backoff.
 
-### 6. Noise Control — Three Cards
-Tap any of the three cards in the **Noise control** card:
+### 6. Noise Control
+Tap **NOISE CANCELLING**, **TRANSPARENCY** or **NORMAL**; the selected one is filled white. All three are disabled while disconnected or while a command is in flight.
 
-| Card | Mode |
-| :--- | :--- |
-| 🔇 **Noise cancellation** | ANC on |
-| ⚪ **Off** | Normal mode |
-| 👂 **Transparency** | Ambient sound passes through |
+### 7. Game Mode
+Flip the **GAME MODE** switch for low-latency gaming and video sync. It shows the **confirmed** state, and stays neutral after connecting until you set it (the buds don't report their current mode).
 
-- The selected card gets an **animated ring** around its icon plus **haptic feedback** when tapped.
-- All three cards are **disabled while disconnected** — connect first.
+### 8. Battery
+The battery row shows **L**, **R** and **CASE**:
 
-### 7. Game Mode Toggle
-Flip the **Game mode** switch for low-latency gaming and video sync (available while connected).
-
-### 8. Battery Pills
-The hero section shows three pills — **L**, **R**, and **Case**:
-
-| Color | Level |
-| :--- | :--- |
-| 🟢 Green | ≥ 50% |
-| 🟡 Amber | 20% – 49% |
-| 🔴 Red | < 20% |
-| `--` | Not reported (the case shows `--` when it reports 0) |
-
-Battery refreshes automatically every **8 seconds** while connected.
+- `--` means that device hasn't reported since you connected.
+- A red dot next to a caption means that device is **charging**.
+- Battery refreshes automatically every **8 seconds** while connected; **↻** requests a fresh reading.
+- Partial reports never blank the other devices.
 
 ### 9. Protocol Monitor
-- Open the **Protocol Monitor** dialog to watch the raw `TX` and `RX` packets in real time.
-- It auto-scrolls and color-codes each line; close it with the back button/dismiss gesture.
+- Tap **MONITOR** at the bottom of the screen to open the **Protocol Monitor** dialog.
+- It shows timestamped, colour-coded `TX`/`RX` lines, capped at 200 entries; **CLEAR** empties it and **CLOSE** dismisses the dialog.
 
 ### 🧯 Android Troubleshooting
 | Problem | Fix |
 | :--- | :--- |
 | **Permission denied** | **Settings → Apps → RealmeBuds → Permissions** → allow *Bluetooth* (Android 12+) or *Location* (Android 7–11), then reopen the app. |
-| **Device not listed** | Pair the buds in system Bluetooth settings first, then reopen **⋮ → Select Device** and tap **Refresh**. |
-| **Won't connect / dropped** | Tap **Disconnect**, wait a couple of seconds, tap **Connect** again. |
+| **Device not listed** | Pair the buds in system Bluetooth settings first, then reopen the app. |
+| **Won't connect / dropped** | Tap **DISCONNECT**, wait a couple of seconds, tap **CONNECT** again. |
 | **Fights with Realme Link** | Only **one** app can hold the RFCOMM session — close Realme Link first. |
 | **Permission prompt never appears** | Android remembers a previous "Don't allow". Set the permission manually in system settings. |
+| **No low-battery notification** | Android 13+: allow notifications for the app. It only fires while the app is open. |
 
 ---
 
 ## 🔄 Reinstalling / Updating
 
-**Windows** — just run the new `Realme_Buds_T200x.exe`; there's nothing to uninstall first. Your `config.json` (last port, auto-connect, activity-log preference) is kept alongside the app, so settings survive an update.
+**Windows** — just run the new `Realme_Buds_T200x.exe`; there's nothing to uninstall first. Your `config.json` (last port, activity-log state, auto-connect, close-to-tray) is kept alongside the app, so settings survive an update.
 
-**Android** — install the new `Realme_Buds_Controller.apk` over the existing app (same signature). If Android reports a signature conflict, uninstall first (you'll need to re-grant permissions).
+**Android** — install the new `Realme_Buds_Controller_min.apk` over the existing app (same signature). If Android reports a signature conflict, uninstall first (you'll need to re-grant permissions). The remembered device survives an in-place upgrade.
 
 ## 🗑️ Uninstall
 

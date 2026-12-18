@@ -1,22 +1,20 @@
 package com.example.realmebuds.theme
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
 
-private val RealmeLightColorScheme = lightColorScheme(
-    primary = RealmeCircleActive,
-    onPrimary = Color.White,
-    secondary = RealmeSwitchActive,
-    onSecondary = Color.White,
-    background = RealmePageBg,
-    onBackground = RealmeTextDark,
-    surface = RealmeCardWhite,
-    onSurface = RealmeTextDark,
-    surfaceVariant = RealmeCircleInactive,
-    onSurfaceVariant = RealmeTextGrey,
-    outline = RealmeDivider
+// Dark Nothing scheme: black surfaces, white type, the one red accent.
+private val NothingDarkColorScheme = darkColorScheme(
+    primary = NothingWhite,
+    onPrimary = NothingBlack,
+    secondary = NothingRed,
+    background = NothingBlack,
+    onBackground = NothingWhite,
+    surface = NothingBlack,
+    onSurface = NothingWhite,
+    outline = NothingLine,
+    surfaceVariant = NothingGray
 )
 
 @Composable
@@ -24,7 +22,7 @@ fun RealmeBudsTheme(
     content: @Composable () -> Unit
 ) {
     MaterialTheme(
-        colorScheme = RealmeLightColorScheme,
+        colorScheme = NothingDarkColorScheme,
         typography = Typography,
         content = content
     )
