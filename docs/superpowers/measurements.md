@@ -27,3 +27,17 @@ with the real 0.25 s read timeout:
 
 Connect-to-confirmed with the real buds: unverified - no buds attached in this
 session. The numbers above cover the drain path only.
+
+## Android recomposition (2026-12-18)
+
+Unverified on device: no Android phone is attached in this session, so the
+Layout Inspector / debug recomposition-counter check has not been run. What
+follows is a static reading of the composable scopes, not a measurement.
+
+`MainScreen` keeps `connectionState` (button enablement), `selectedDevice`,
+`lastError`, `activeAncMode` and `isGameModeOn`. The battery levels and
+charging flags are collected only in `BatteryRow`, the connected device name
+only in `Header`, and the paired-device list only in `DeviceList`. A battery
+tick therefore invalidates `BatteryRow` alone, not the rest of the screen. The
+ANC mode list is a top-level val and each device row is keyed by address.
+Measured recomposition counts are still pending a phone session.

@@ -29,6 +29,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,6 +60,13 @@ private val NothingRed = Color(0xFFD71921)
 private val Doto = FontFamily(Font(R.font.doto))
 private val CaptionSize = 10.sp
 
+/** ANC buttons in display order; top-level so recomposition never rebuilds it. */
+private val AncModes = listOf(
+    RealmeProtocol.AncMode.NOISE_CANCELLING,
+    RealmeProtocol.AncMode.TRANSPARENCY,
+    RealmeProtocol.AncMode.NORMAL
+)
+
 /**
  * Minimal controller: connect, game mode, ANC / transparency / normal, battery.
  */
@@ -71,13 +79,9 @@ fun MainScreen(
     val context = LocalContext.current
 
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
-    val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
     val selectedDevice by viewModel.selectedDevice.collectAsStateWithLifecycle()
     val activeAncMode by viewModel.activeAncMode.collectAsStateWithLifecycle()
     val isGameModeOn by viewModel.isGameModeOn.collectAsStateWithLifecycle()
-    val batteryLeft by viewModel.batteryLeft.collectAsStateWithLifecycle()
-    val batteryRight by viewModel.batteryRight.collectAsStateWithLifecycle()
-    val batteryCase by viewModel.batteryCase.collectAsStateWithLifecycle()
     val lastError by viewModel.lastError.collectAsStateWithLifecycle()
 
     val isConnected = connectionState is ConnectionState.Connected
@@ -121,37 +125,12 @@ fun MainScreen(
             verticalArrangement = Arrangement.spacedBy(0.dp)
         ) {
             // ------------------------------------------------------------ header
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("realme", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
-                Text(" ● ", fontSize = 12.sp, color = NothingRed)
-                Text("buds", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    when (val state = connectionState) {
-                        is ConnectionState.Connected -> state.deviceName
-                        is ConnectionState.Connecting -> "connecting..."
-                        else -> "offline"
-                    },
-                    fontSize = CaptionSize,
-                    color = NothingGray
-                )
-            }
+            Header(viewModel)
 
             Divider()
 
             // ----------------------------------------------------------- battery
-            Row(
-                modifier = Modifier.padding(top = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(28.dp)
-            ) {
-                BatteryBlock("left", batteryLeft)
-                BatteryBlock("right", batteryRight)
-                BatteryBlock("case", batteryCase)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { viewModel.refreshBattery() }, enabled = isConnected) {
-                    Text("↻", color = if (isConnected) NothingWhite else NothingGray, fontSize = 18.sp)
-                }
-            }
+            BatteryRow(viewModel)
 
             Divider()
 
@@ -160,11 +139,7 @@ fun MainScreen(
             Caption("Noise control")
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    RealmeProtocol.AncMode.NOISE_CANCELLING,
-                    RealmeProtocol.AncMode.TRANSPARENCY,
-                    RealmeProtocol.AncMode.NORMAL
-                ).forEach { mode ->
+                AncModes.forEach { mode ->
                     val selected = activeAncMode == mode
                     val onClick = { viewModel.setAncMode(mode) }
                     if (selected) {
@@ -215,16 +190,7 @@ fun MainScreen(
             Spacer(Modifier.height(16.dp))
             Caption(if (isConnected) "Paired devices" else "Choose a device")
             Spacer(Modifier.height(4.dp))
-            pairedDevices.forEach { device ->
-                val selected = device == selectedDevice
-                TextButton(onClick = { viewModel.selectDevice(device) }) {
-                    Text(
-                        (if (selected) "● " else "○ ") + device.name,
-                        color = if (selected) NothingWhite else NothingGray,
-                        fontSize = 14.sp
-                    )
-                }
-            }
+            DeviceList(viewModel)
 
             Button(
                 onClick = {
@@ -266,6 +232,85 @@ fun MainScreen(
     }
 }
 
+/**
+ * Title row plus the connected device's name. Collects [MainScreenViewModel.connectionState]
+ * itself so a connection change repaints only this row.
+ */
+@Composable
+private fun Header(viewModel: MainScreenViewModel) {
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("realme", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
+        Text(" ● ", fontSize = 12.sp, color = NothingRed)
+        Text("buds", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
+        Spacer(Modifier.weight(1f))
+        Text(
+            when (val state = connectionState) {
+                is ConnectionState.Connected -> state.deviceName
+                is ConnectionState.Connecting -> "connecting..."
+                else -> "offline"
+            },
+            fontSize = CaptionSize,
+            color = NothingGray
+        )
+    }
+}
+
+/**
+ * Battery levels for both earbuds and the case, plus the refresh button.
+ * Every battery flow is collected here, so a battery tick recomposes this row
+ * only - never the whole screen.
+ */
+@Composable
+private fun BatteryRow(viewModel: MainScreenViewModel) {
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val batteryLeft by viewModel.batteryLeft.collectAsStateWithLifecycle()
+    val batteryRight by viewModel.batteryRight.collectAsStateWithLifecycle()
+    val batteryCase by viewModel.batteryCase.collectAsStateWithLifecycle()
+    val chargingLeft by viewModel.batteryChargingLeft.collectAsStateWithLifecycle()
+    val chargingRight by viewModel.batteryChargingRight.collectAsStateWithLifecycle()
+    val chargingCase by viewModel.batteryChargingCase.collectAsStateWithLifecycle()
+
+    val isConnected = connectionState is ConnectionState.Connected
+
+    Row(
+        modifier = Modifier.padding(top = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(28.dp)
+    ) {
+        BatteryBlock("left", batteryLeft, chargingLeft)
+        BatteryBlock("right", batteryRight, chargingRight)
+        BatteryBlock("case", batteryCase, chargingCase)
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { viewModel.refreshBattery() }, enabled = isConnected) {
+            Text("↻", color = if (isConnected) NothingWhite else NothingGray, fontSize = 18.sp)
+        }
+    }
+}
+
+/**
+ * Paired-device rows. Each row is keyed by address so Compose keeps its
+ * identity when the list changes order or gains a device.
+ */
+@Composable
+private fun DeviceList(viewModel: MainScreenViewModel) {
+    val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
+    val selectedDevice by viewModel.selectedDevice.collectAsStateWithLifecycle()
+
+    pairedDevices.forEach { device ->
+        key(device.address) {
+            val selected = device == selectedDevice
+            TextButton(onClick = { viewModel.selectDevice(device) }) {
+                Text(
+                    (if (selected) "● " else "○ ") + device.name,
+                    color = if (selected) NothingWhite else NothingGray,
+                    fontSize = 14.sp
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun Caption(text: String) {
     Text(text.uppercase(), fontSize = CaptionSize, color = NothingGray)
@@ -277,7 +322,7 @@ private fun Divider() {
 }
 
 @Composable
-private fun BatteryBlock(label: String, level: Int?) {
+private fun BatteryBlock(label: String, level: Int?, charging: Boolean) {
     Column {
         Text(
             level?.toString() ?: "--",
@@ -285,6 +330,16 @@ private fun BatteryBlock(label: String, level: Int?) {
             fontSize = 36.sp,
             color = NothingWhite
         )
-        Text(label.uppercase(), fontSize = CaptionSize, color = NothingGray)
+        Row {
+            Text(label.uppercase(), fontSize = CaptionSize, color = NothingGray)
+            if (charging) {
+                Text(
+                    "•",
+                    fontSize = CaptionSize,
+                    color = NothingRed,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
+        }
     }
 }

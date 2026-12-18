@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -184,14 +185,17 @@ class BluetoothController(private val context: Context) {
         data class Failed(val reason: String) : ConnectOutcome
     }
 
-    @Synchronized
     fun log(level: String, message: String) {
+        // The list update is atomic via update(); only the shared
+        // SimpleDateFormat still needs a lock (it is not thread-safe and
+        // log() runs on the reader thread as well as on transaction threads).
+        val timestamp = synchronized(timeFormat) { timeFormat.format(Date()) }
         val entry = LogEntry(
-            timestamp = timeFormat.format(Date()),
+            timestamp = timestamp,
             level = level,
             message = message
         )
-        _logEntries.value = (_logEntries.value + entry).takeLast(200)
+        _logEntries.update { (it + entry).takeLast(200) }
     }
 
     fun clearLogs() {
