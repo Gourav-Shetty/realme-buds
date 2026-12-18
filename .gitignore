@@ -8,8 +8,8 @@ env/
 *.egg-info/
 
 # ---- PyInstaller ----
-# Root Realme_Buds_T200x.exe is a tracked release artifact; only the
-# intermediates produced by build_exe.py are ignored.
+# The root Realme_Buds_T200x.exe is a tracked release artifact; only
+# the build intermediates are ignored.
 /build/
 /dist/
 *.tar

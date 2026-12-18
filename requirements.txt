@@ -1,7 +1,6 @@
 # Runtime dependencies
 pyserial
 Pillow
-customtkinter
 pystray
 
 # Build (PyInstaller one-file Windows executable)
