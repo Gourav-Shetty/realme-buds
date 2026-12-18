@@ -31,6 +31,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -47,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -57,18 +58,10 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
-import com.example.realmebuds.R
 import com.example.realmebuds.bluetooth.ConnectionState
 import com.example.realmebuds.protocol.RealmeProtocol
+import com.example.realmebuds.theme.Doto
 
-// Nothing-style tokens: pure black, white type, red accent, one gray.
-private val NothingBlack = Color(0xFF000000)
-private val NothingWhite = Color(0xFFFFFFFF)
-private val NothingGray = Color(0xFF8A8A8A)
-private val NothingLine = Color(0xFF2A2A2A)
-private val NothingRed = Color(0xFFD71921)
-
-private val Doto = FontFamily(Font(R.font.doto))
 private val CaptionSize = 10.sp
 
 /** ANC buttons in display order; top-level so recomposition never rebuilds it. */
@@ -122,7 +115,7 @@ fun MainScreen(
         onPauseOrDispose {}
     }
 
-    Box(modifier = modifier.fillMaxSize().background(NothingBlack)) {
+    Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -154,16 +147,16 @@ fun MainScreen(
                             onClick = onClick,
                             enabled = enabled,
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = NothingWhite,
-                                contentColor = NothingBlack
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
                             )
                         ) { Text(mode.displayName.uppercase(), fontSize = CaptionSize) }
                     } else {
                         OutlinedButton(
                             onClick = onClick,
                             enabled = enabled,
-                            border = BorderStroke(1.dp, NothingLine),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = NothingWhite)
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onBackground)
                         ) { Text(mode.displayName.uppercase(), fontSize = CaptionSize) }
                     }
                 }
@@ -176,17 +169,17 @@ fun MainScreen(
                 modifier = Modifier.padding(top = 16.dp).fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("GAME MODE", fontSize = CaptionSize, color = NothingGray, modifier = Modifier.weight(1f))
+                Text("GAME MODE", fontSize = CaptionSize, color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.weight(1f))
                 Switch(
                     checked = isGameModeOn == true,
                     onCheckedChange = { viewModel.setGameMode(it) },
                     enabled = isConnected && !isCommandInFlight,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = NothingWhite,
-                        checkedTrackColor = NothingRed,
-                        uncheckedThumbColor = NothingGray,
-                        uncheckedTrackColor = NothingBlack,
-                        uncheckedBorderColor = NothingLine
+                        checkedThumbColor = MaterialTheme.colorScheme.onBackground,
+                        checkedTrackColor = MaterialTheme.colorScheme.secondary,
+                        uncheckedThumbColor = MaterialTheme.colorScheme.surfaceVariant,
+                        uncheckedTrackColor = MaterialTheme.colorScheme.background,
+                        uncheckedBorderColor = MaterialTheme.colorScheme.outline
                     )
                 )
             }
@@ -222,10 +215,10 @@ fun MainScreen(
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
-                        color = NothingWhite,
+                        color = MaterialTheme.colorScheme.onBackground,
                         strokeWidth = 2.dp
                     )
-                    Text("CONNECTING", fontSize = CaptionSize, color = NothingGray)
+                    Text("CONNECTING", fontSize = CaptionSize, color = MaterialTheme.colorScheme.surfaceVariant)
                 }
             }
 
@@ -239,8 +232,8 @@ fun MainScreen(
                 enabled = isConnected || isConnecting || selectedDevice != null,
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = NothingWhite,
-                    contentColor = NothingBlack
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
                 Text(
@@ -260,12 +253,12 @@ fun MainScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         message,
-                        color = NothingRed,
+                        color = MaterialTheme.colorScheme.secondary,
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = { viewModel.dismissError() }) {
-                        Text("DISMISS", color = NothingGray, fontSize = CaptionSize)
+                        Text("DISMISS", color = MaterialTheme.colorScheme.surfaceVariant, fontSize = CaptionSize)
                     }
                 }
             }
@@ -273,7 +266,7 @@ fun MainScreen(
             // ----------------------------------------------------------- monitor
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = { viewModel.openProtocolMonitor() }) {
-                Text("MONITOR", color = NothingGray, fontSize = CaptionSize)
+                Text("MONITOR", color = MaterialTheme.colorScheme.surfaceVariant, fontSize = CaptionSize)
             }
         }
     }
@@ -292,9 +285,9 @@ private fun Header(viewModel: MainScreenViewModel) {
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
 
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("realme", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
-        Text(" ● ", fontSize = 12.sp, color = NothingRed)
-        Text("buds", fontFamily = Doto, fontSize = 28.sp, color = NothingWhite)
+        Text("realme", fontFamily = Doto, fontSize = 28.sp, color = MaterialTheme.colorScheme.onBackground)
+        Text(" ● ", fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+        Text("buds", fontFamily = Doto, fontSize = 28.sp, color = MaterialTheme.colorScheme.onBackground)
         Spacer(Modifier.weight(1f))
         Text(
             when (val state = connectionState) {
@@ -303,7 +296,7 @@ private fun Header(viewModel: MainScreenViewModel) {
                 else -> "offline"
             },
             fontSize = CaptionSize,
-            color = NothingGray
+            color = MaterialTheme.colorScheme.surfaceVariant
         )
     }
 }
@@ -334,7 +327,11 @@ private fun BatteryRow(viewModel: MainScreenViewModel) {
         BatteryBlock("case", batteryCase, chargingCase)
         Spacer(Modifier.weight(1f))
         TextButton(onClick = { viewModel.refreshBattery() }, enabled = isConnected) {
-            Text("↻", color = if (isConnected) NothingWhite else NothingGray, fontSize = 18.sp)
+            Text(
+                "↻",
+                color = if (isConnected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
+                fontSize = 18.sp
+            )
         }
     }
 }
@@ -354,7 +351,7 @@ private fun DeviceList(viewModel: MainScreenViewModel) {
             TextButton(onClick = { viewModel.selectDevice(device) }) {
                 Text(
                     (if (selected) "● " else "○ ") + device.name,
-                    color = if (selected) NothingWhite else NothingGray,
+                    color = if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant,
                     fontSize = 14.sp
                 )
             }
@@ -371,14 +368,14 @@ private fun PermissionRationale(onOpenSettings: () -> Unit) {
     Text(
         "Bluetooth access is needed to find and control your buds. " +
             "Grant it in the app settings and come back.",
-        color = NothingGray,
+        color = MaterialTheme.colorScheme.surfaceVariant,
         fontSize = 12.sp
     )
     Spacer(Modifier.height(8.dp))
     OutlinedButton(
         onClick = onOpenSettings,
-        border = BorderStroke(1.dp, NothingLine),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = NothingWhite)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onBackground)
     ) {
         Text("OPEN SETTINGS", fontSize = CaptionSize)
     }
@@ -397,15 +394,15 @@ private fun ProtocolMonitorDialog(viewModel: MainScreenViewModel) {
 
     AlertDialog(
         onDismissRequest = { viewModel.closeProtocolMonitor() },
-        containerColor = NothingBlack,
-        titleContentColor = NothingWhite,
-        textContentColor = NothingWhite,
+        containerColor = MaterialTheme.colorScheme.background,
+        titleContentColor = MaterialTheme.colorScheme.onBackground,
+        textContentColor = MaterialTheme.colorScheme.onBackground,
         title = {
-            Text("PROTOCOL MONITOR", fontFamily = Doto, fontSize = 18.sp, color = NothingWhite)
+            Text("PROTOCOL MONITOR", fontFamily = Doto, fontSize = 18.sp, color = MaterialTheme.colorScheme.onBackground)
         },
         text = {
             if (entries.isEmpty()) {
-                Text("No traffic yet.", color = NothingGray, fontSize = 12.sp)
+                Text("No traffic yet.", color = MaterialTheme.colorScheme.surfaceVariant, fontSize = 12.sp)
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
@@ -417,20 +414,20 @@ private fun ProtocolMonitorDialog(viewModel: MainScreenViewModel) {
                                 entry.timestamp,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp,
-                                color = NothingGray
+                                color = MaterialTheme.colorScheme.surfaceVariant
                             )
                             Text(
                                 entry.level,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp,
-                                color = logLevelColor(entry.level),
+                                color = logLevelColor(entry.level, MaterialTheme.colorScheme),
                                 modifier = Modifier.width(56.dp)
                             )
                             Text(
                                 entry.message,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp,
-                                color = logLevelColor(entry.level),
+                                color = logLevelColor(entry.level, MaterialTheme.colorScheme),
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -440,23 +437,23 @@ private fun ProtocolMonitorDialog(viewModel: MainScreenViewModel) {
         },
         confirmButton = {
             TextButton(onClick = { viewModel.clearLogs() }) {
-                Text("CLEAR", color = NothingRed, fontSize = CaptionSize)
+                Text("CLEAR", color = MaterialTheme.colorScheme.secondary, fontSize = CaptionSize)
             }
         },
         dismissButton = {
             TextButton(onClick = { viewModel.closeProtocolMonitor() }) {
-                Text("CLOSE", color = NothingGray, fontSize = CaptionSize)
+                Text("CLOSE", color = MaterialTheme.colorScheme.surfaceVariant, fontSize = CaptionSize)
             }
         }
     )
 }
 
 /** Mirrors the Windows activity log: TX muted, RX bright, errors red. */
-private fun logLevelColor(level: String): Color = when (level) {
-    "TX" -> NothingGray
-    "RX", "SUCCESS" -> NothingWhite
-    "ERROR" -> NothingRed
-    else -> NothingGray
+private fun logLevelColor(level: String, colors: ColorScheme): Color = when (level) {
+    "TX" -> colors.surfaceVariant
+    "RX", "SUCCESS" -> colors.onBackground
+    "ERROR" -> colors.secondary
+    else -> colors.surfaceVariant
 }
 
 /**
@@ -482,12 +479,12 @@ private fun hasBluetoothPermissions(context: Context): Boolean =
 
 @Composable
 private fun Caption(text: String) {
-    Text(text.uppercase(), fontSize = CaptionSize, color = NothingGray)
+    Text(text.uppercase(), fontSize = CaptionSize, color = MaterialTheme.colorScheme.surfaceVariant)
 }
 
 @Composable
 private fun Divider() {
-    Box(Modifier.fillMaxWidth().padding(top = 16.dp).height(1.dp).background(NothingLine))
+    Box(Modifier.fillMaxWidth().padding(top = 16.dp).height(1.dp).background(MaterialTheme.colorScheme.outline))
 }
 
 @Composable
@@ -497,15 +494,15 @@ private fun BatteryBlock(label: String, level: Int?, charging: Boolean) {
             level?.toString() ?: "--",
             fontFamily = Doto,
             fontSize = 36.sp,
-            color = NothingWhite
+            color = MaterialTheme.colorScheme.onBackground
         )
         Row {
-            Text(label.uppercase(), fontSize = CaptionSize, color = NothingGray)
+            Text(label.uppercase(), fontSize = CaptionSize, color = MaterialTheme.colorScheme.surfaceVariant)
             if (charging) {
                 Text(
                     "•",
                     fontSize = CaptionSize,
-                    color = NothingRed,
+                    color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.padding(start = 4.dp)
                 )
             }
