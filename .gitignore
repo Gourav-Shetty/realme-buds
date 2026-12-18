@@ -37,3 +37,6 @@ desktop.ini
 
 # ---- Logs / misc ----
 *.log
+
+# ---- Superpowers SDD workspace ----
+.superpowers/
