@@ -19,6 +19,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * A command the user just sent whose confirming state update has not arrived
+ * yet. Carrying the expected state lets the collector clear the in-flight flag
+ * only on the real confirmation instead of on any state change.
+ */
+private sealed interface PendingCommand {
+    data class Anc(val mode: RealmeProtocol.AncMode) : PendingCommand
+    data class Game(val enabled: Boolean) : PendingCommand
+}
+
 class MainScreenViewModel(application: Application) : AndroidViewModel(application) {
 
     val bluetoothController = BluetoothController(application.applicationContext)
@@ -59,6 +69,13 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
     /**
+     * The command (ANC / game mode) currently awaiting confirmation, or null.
+     * Matched against the controller's state flows so the in-flight flag
+     * clears when the earbuds actually report the requested state.
+     */
+    private val _pendingCommand = MutableStateFlow<PendingCommand?>(null)
+
+    /**
      * True while a command (ANC / game mode) is waiting for the earbuds to
      * confirm. Cleared when the corresponding state confirms, or on timeout.
      */
@@ -94,10 +111,13 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         viewModelScope.launch {
-            combine(activeAncMode, isGameModeOn) { anc, game -> anc to game }.collect {
-                if (_isCommandInFlight.value) {
-                    commandTimeoutJob?.cancel()
-                    _isCommandInFlight.value = false
+            combine(activeAncMode, isGameModeOn) { anc, game -> anc to game }.collect { (anc, game) ->
+                // Clear the in-flight flag only when the pending command's
+                // expected state arrives; the timeout below is just a fallback.
+                when (val pending = _pendingCommand.value) {
+                    is PendingCommand.Anc -> if (anc == pending.mode) clearPendingCommand()
+                    is PendingCommand.Game -> if (game == pending.enabled) clearPendingCommand()
+                    null -> Unit
                 }
             }
         }
@@ -159,17 +179,15 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setAncMode(mode: RealmeProtocol.AncMode) {
+        // Mark before sending: the confirmation can arrive before this
+        // function returns on a fast link.
+        if (activeAncMode.value != mode) markCommandInFlight(PendingCommand.Anc(mode))
         bluetoothController.setAncMode(mode)
-        if (activeAncMode.value != mode) {
-            markCommandInFlight()
-        }
     }
 
     fun setGameMode(enabled: Boolean) {
+        if (isGameModeOn.value != enabled) markCommandInFlight(PendingCommand.Game(enabled))
         bluetoothController.setGameMode(enabled)
-        if (isGameModeOn.value != enabled) {
-            markCommandInFlight()
-        }
     }
 
     fun openDeviceDialog() { _showDeviceDialog.value = true }
@@ -185,13 +203,25 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         bluetoothController.clearLogs()
     }
 
-    private fun markCommandInFlight() {
-        _isCommandInFlight.value = true
+    private fun markCommandInFlight(command: PendingCommand) {
+        setPendingCommand(command)
         commandTimeoutJob?.cancel()
         commandTimeoutJob = viewModelScope.launch {
-            delay(2_500L)
-            _isCommandInFlight.value = false
+            delay(COMMAND_TIMEOUT_MS)
+            // Fallback only: the earbuds never confirmed this command.
+            if (_pendingCommand.value == command) setPendingCommand(null)
         }
+    }
+
+    private fun clearPendingCommand() {
+        commandTimeoutJob?.cancel()
+        commandTimeoutJob = null
+        setPendingCommand(null)
+    }
+
+    private fun setPendingCommand(command: PendingCommand?) {
+        _pendingCommand.value = command
+        _isCommandInFlight.value = command != null
     }
 
     override fun onCleared() {
@@ -199,5 +229,10 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         // Terminal teardown: closes the socket and cancels the controller's
         // whole coroutine scope, so nothing outlives the ViewModel.
         bluetoothController.shutdown()
+    }
+
+    private companion object {
+        /** Fallback clear for a command the earbuds never confirm. */
+        const val COMMAND_TIMEOUT_MS = 2_500L
     }
 }

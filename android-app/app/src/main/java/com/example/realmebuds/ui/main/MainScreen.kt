@@ -1,8 +1,12 @@
 package com.example.realmebuds.ui.main
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -15,12 +19,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -43,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
@@ -82,38 +93,33 @@ fun MainScreen(
     val selectedDevice by viewModel.selectedDevice.collectAsStateWithLifecycle()
     val activeAncMode by viewModel.activeAncMode.collectAsStateWithLifecycle()
     val isGameModeOn by viewModel.isGameModeOn.collectAsStateWithLifecycle()
+    val isCommandInFlight by viewModel.isCommandInFlight.collectAsStateWithLifecycle()
     val lastError by viewModel.lastError.collectAsStateWithLifecycle()
+    val showProtocolMonitor by viewModel.showProtocolMonitor.collectAsStateWithLifecycle()
 
     val isConnected = connectionState is ConnectionState.Connected
+    val isConnecting = connectionState is ConnectionState.Connecting
 
     // Bluetooth permissions (required before any device access).
-    val requiredPermissions = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-        } else {
-            arrayOf(
-                Manifest.permission.BLUETOOTH,
-                Manifest.permission.BLUETOOTH_ADMIN,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
-        }
-    }
-    var permissionsGranted by remember {
-        mutableStateOf(
-            requiredPermissions.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
-        )
-    }
+    val requiredPermissions = remember { requiredBluetoothPermissions() }
+    var permissionsGranted by remember { mutableStateOf(hasBluetoothPermissions(context)) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         permissionsGranted = results.values.all { it }
-        if (permissionsGranted) viewModel.refreshDevices()
     }
     LaunchedEffect(Unit) {
         if (!permissionsGranted) permissionLauncher.launch(requiredPermissions)
-        else viewModel.refreshDevices()
+    }
+    LaunchedEffect(permissionsGranted) {
+        // First composition with permission, or back from the settings screen.
+        if (permissionsGranted) viewModel.refreshDevices()
+    }
+    // The user can revoke a permission in system settings while the app is
+    // backgrounded, so never trust the state from the last composition.
+    LifecycleResumeEffect(Unit) {
+        permissionsGranted = hasBluetoothPermissions(context)
+        onPauseOrDispose {}
     }
 
     Box(modifier = modifier.fillMaxSize().background(NothingBlack)) {
@@ -141,11 +147,12 @@ fun MainScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AncModes.forEach { mode ->
                     val selected = activeAncMode == mode
+                    val enabled = isConnected && !isCommandInFlight
                     val onClick = { viewModel.setAncMode(mode) }
                     if (selected) {
                         Button(
                             onClick = onClick,
-                            enabled = isConnected,
+                            enabled = enabled,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = NothingWhite,
                                 contentColor = NothingBlack
@@ -154,7 +161,7 @@ fun MainScreen(
                     } else {
                         OutlinedButton(
                             onClick = onClick,
-                            enabled = isConnected,
+                            enabled = enabled,
                             border = BorderStroke(1.dp, NothingLine),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = NothingWhite)
                         ) { Text(mode.displayName.uppercase(), fontSize = CaptionSize) }
@@ -173,7 +180,7 @@ fun MainScreen(
                 Switch(
                     checked = isGameModeOn == true,
                     onCheckedChange = { viewModel.setGameMode(it) },
-                    enabled = isConnected,
+                    enabled = isConnected && !isCommandInFlight,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = NothingWhite,
                         checkedTrackColor = NothingRed,
@@ -188,16 +195,48 @@ fun MainScreen(
 
             // -------------------------------------------------------- connection
             Spacer(Modifier.height(16.dp))
-            Caption(if (isConnected) "Paired devices" else "Choose a device")
-            Spacer(Modifier.height(4.dp))
-            DeviceList(viewModel)
+            if (permissionsGranted) {
+                Caption(if (isConnected) "Paired devices" else "Choose a device")
+                Spacer(Modifier.height(4.dp))
+                DeviceList(viewModel)
+            } else {
+                Caption("Bluetooth permission")
+                Spacer(Modifier.height(4.dp))
+                PermissionRationale(
+                    onOpenSettings = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                )
+            }
+
+            if (isConnecting) {
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = NothingWhite,
+                        strokeWidth = 2.dp
+                    )
+                    Text("CONNECTING", fontSize = CaptionSize, color = NothingGray)
+                }
+            }
 
             Button(
                 onClick = {
-                    if (isConnected) viewModel.toggleConnection()
-                    else selectedDevice?.let { viewModel.connectTo(it) }
+                    when {
+                        isConnected || isConnecting -> viewModel.toggleConnection()
+                        else -> selectedDevice?.let { viewModel.connectTo(it) }
+                    }
                 },
-                enabled = isConnected || selectedDevice != null,
+                enabled = isConnected || isConnecting || selectedDevice != null,
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = NothingWhite,
@@ -205,7 +244,11 @@ fun MainScreen(
                 )
             ) {
                 Text(
-                    if (isConnected) "DISCONNECT" else "CONNECT",
+                    when {
+                        isConnecting -> "CANCEL"
+                        isConnected -> "DISCONNECT"
+                        else -> "CONNECT"
+                    },
                     fontSize = CaptionSize,
                     textAlign = TextAlign.Center
                 )
@@ -227,8 +270,16 @@ fun MainScreen(
                 }
             }
 
+            // ----------------------------------------------------------- monitor
             Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { viewModel.openProtocolMonitor() }) {
+                Text("MONITOR", color = NothingGray, fontSize = CaptionSize)
+            }
         }
+    }
+
+    if (showProtocolMonitor) {
+        ProtocolMonitorDialog(viewModel)
     }
 }
 
@@ -310,6 +361,124 @@ private fun DeviceList(viewModel: MainScreenViewModel) {
         }
     }
 }
+
+/**
+ * Shown when the Bluetooth permission is missing: why the app needs it and
+ * the system-settings path (the only way back after "don't ask again").
+ */
+@Composable
+private fun PermissionRationale(onOpenSettings: () -> Unit) {
+    Text(
+        "Bluetooth access is needed to find and control your buds. " +
+            "Grant it in the app settings and come back.",
+        color = NothingGray,
+        fontSize = 12.sp
+    )
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        onClick = onOpenSettings,
+        border = BorderStroke(1.dp, NothingLine),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = NothingWhite)
+    ) {
+        Text("OPEN SETTINGS", fontSize = CaptionSize)
+    }
+}
+
+/**
+ * Protocol traffic. Collects [MainScreenViewModel.logEntries] itself so a new
+ * log line recomposes the dialog list, not the whole screen.
+ */
+@Composable
+private fun ProtocolMonitorDialog(viewModel: MainScreenViewModel) {
+    val logEntries by viewModel.logEntries.collectAsStateWithLifecycle()
+    // The controller keeps the last 200 entries; cap here again so the dialog
+    // stays bounded even if that buffer is ever raised.
+    val entries = remember(logEntries) { logEntries.takeLast(200) }
+
+    AlertDialog(
+        onDismissRequest = { viewModel.closeProtocolMonitor() },
+        containerColor = NothingBlack,
+        titleContentColor = NothingWhite,
+        textContentColor = NothingWhite,
+        title = {
+            Text("PROTOCOL MONITOR", fontFamily = Doto, fontSize = 18.sp, color = NothingWhite)
+        },
+        text = {
+            if (entries.isEmpty()) {
+                Text("No traffic yet.", color = NothingGray, fontSize = 12.sp)
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(entries) { entry ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                entry.timestamp,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = NothingGray
+                            )
+                            Text(
+                                entry.level,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = logLevelColor(entry.level),
+                                modifier = Modifier.width(56.dp)
+                            )
+                            Text(
+                                entry.message,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = logLevelColor(entry.level),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { viewModel.clearLogs() }) {
+                Text("CLEAR", color = NothingRed, fontSize = CaptionSize)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { viewModel.closeProtocolMonitor() }) {
+                Text("CLOSE", color = NothingGray, fontSize = CaptionSize)
+            }
+        }
+    )
+}
+
+/** Mirrors the Windows activity log: TX muted, RX bright, errors red. */
+private fun logLevelColor(level: String): Color = when (level) {
+    "TX" -> NothingGray
+    "RX", "SUCCESS" -> NothingWhite
+    "ERROR" -> NothingRed
+    else -> NothingGray
+}
+
+/**
+ * Runtime Bluetooth permissions this Android version needs: the split
+ * CONNECT/SCAN pair from Android 12, the legacy pair plus location before it.
+ */
+private fun requiredBluetoothPermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+    } else {
+        arrayOf(
+            Manifest.permission.BLUETOOTH,
+            Manifest.permission.BLUETOOTH_ADMIN,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+    }
+
+/** True when every Bluetooth permission this Android version needs is granted. */
+private fun hasBluetoothPermissions(context: Context): Boolean =
+    requiredBluetoothPermissions().all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
 
 @Composable
 private fun Caption(text: String) {

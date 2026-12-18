@@ -208,7 +208,8 @@ class BluetoothController(private val context: Context) {
         return try {
             adapter.bondedDevices?.map { device ->
                 BluetoothDeviceItem(
-                    name = device.name ?: "Unknown Device",
+                    // A per-device name lookup failure must not blank the list.
+                    name = deviceNameOrUnknown(device),
                     address = device.address
                 )
             }?.sortedWith(compareByDescending<BluetoothDeviceItem> {
@@ -220,6 +221,14 @@ class BluetoothController(private val context: Context) {
             emptyList()
         }
     }
+
+    /** One device's display name; a SecurityException here keeps the others. */
+    private fun deviceNameOrUnknown(device: BluetoothDevice): String =
+        try {
+            device.name ?: "Unknown Device"
+        } catch (e: SecurityException) {
+            "Unknown Device"
+        }
 
     /**
      * Starts a connect attempt and returns its [Job] so callers can await the
