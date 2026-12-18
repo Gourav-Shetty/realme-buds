@@ -51,6 +51,9 @@ BATTERY_NAMES = {"left": "Left earbud", "right": "Right earbud", "case": "Case"}
 # Auto-reconnect gives up once the buds have had this long to show up.
 RECONNECT_BUDGET = 60.0
 
+# A command that never reports back must not leave the controls disabled.
+BUSY_TIMEOUT_MS = 6000
+
 
 def bundle_dir() -> str:
     """Directory holding bundled data (works for both script and PyInstaller exe)."""
@@ -105,6 +108,7 @@ class App(tk.Tk):
         self._reconnect_delays = retry_delays()
         self._low_battery_armed = {"left": True, "right": True, "case": True}
         self._quitting = False
+        self._busy_watchdog_id: str | None = None
 
         self.core.on_connection_change = lambda c, p, e: self.events.put(("conn", c, p, e))
         self.core.on_state_change = lambda g, a: self.events.put(("state", g, a))
@@ -300,9 +304,27 @@ class App(tk.Tk):
         return ""
 
     def _set_busy(self, busy: bool) -> None:
-        """Flag a command in flight so every device control is disabled."""
+        """Flag a command in flight so every device control is disabled.
+
+        A watchdog re-enables the controls if the worker never reports back
+        (for example when it swallows an unexpected exception).
+        """
         self.busy = busy
+        if self._busy_watchdog_id is not None:
+            self.after_cancel(self._busy_watchdog_id)
+            self._busy_watchdog_id = None
+        if busy:
+            self._busy_watchdog_id = self.after(BUSY_TIMEOUT_MS, self._busy_timeout)
         self._sync_controls()
+
+    def _busy_timeout(self) -> None:
+        """No result arrived in time: drop busy instead of locking the UI."""
+        self._busy_watchdog_id = None
+        if not self.busy:
+            return
+        self.busy = False
+        self._sync_controls()
+        self._set_last_action("No response from the buds - controls re-enabled", ok=False)
 
     def _sync_controls(self) -> None:
         """Device controls are live only while connected and idle; connect stays usable."""
@@ -442,11 +464,18 @@ class App(tk.Tk):
     def _poll_events(self) -> None:
         try:
             while not self._quitting:
-                self._handle(*self.events.get_nowait())
-        except queue.Empty:
-            pass
-        if not self._quitting:
-            self.after(100, self._poll_events)
+                try:
+                    item = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(*item)
+                except Exception as exc:
+                    # One bad event must not stop every later one.
+                    self._set_last_action(f"UI error: {exc}", ok=False)
+        finally:
+            if not self._quitting:
+                self.after(100, self._poll_events)
 
     def _handle(self, kind: str, *data) -> None:
         if kind == "conn":
@@ -467,6 +496,9 @@ class App(tk.Tk):
                     self.tray.notify("realme buds", "Reconnected")
             else:
                 self._set_last_action(f"Disconnected from {port}")
+            if not connected:
+                # Unknown again: nothing is confirmed until the buds say so.
+                self._reset_state_visuals()
         elif kind == "state":
             game, anc = data
             if game is not None:
@@ -532,12 +564,19 @@ class App(tk.Tk):
             else:
                 button.configure(bg=BG, fg=FG)
 
+    def _reset_state_visuals(self) -> None:
+        """Back to neutral/unknown: no ANC highlight, game mode off and muted."""
+        self._paint_game(False)
+        for button in self.anc_buttons.values():
+            button.configure(bg=BG, fg=FG)
+
     def _show_window(self) -> None:
         self.deiconify()
         self.lift()
 
     def _on_close(self) -> None:
-        if self.config.get("close_to_tray"):
+        # Withdrawing is only safe when the tray icon exists to bring us back.
+        if self.config.get("close_to_tray") and self.tray.is_active:
             self.withdraw()
             return
         self._quit()
@@ -545,6 +584,9 @@ class App(tk.Tk):
     def _quit(self) -> None:
         self._quitting = True
         self._stop_reconnect()
+        if self._busy_watchdog_id is not None:
+            self.after_cancel(self._busy_watchdog_id)
+            self._busy_watchdog_id = None
         self._save_config()
         self.tray.stop()
         self.core.close()

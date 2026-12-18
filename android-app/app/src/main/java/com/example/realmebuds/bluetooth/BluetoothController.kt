@@ -252,7 +252,20 @@ class BluetoothController(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun connect(address: String): Job = scope.launch {
         val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
+        if (adapter == null) {
+            _connectionState.value = ConnectionState.Error("Bluetooth is disabled or not available")
+            log("ERROR", "Bluetooth is disabled or not available")
+            return@launch
+        }
+        // isEnabled itself needs BLUETOOTH_CONNECT on Android 12+, and the
+        // permission can be revoked while the app is in the background.
+        val adapterEnabled = try {
+            adapter.isEnabled
+        } catch (e: SecurityException) {
+            log("ERROR", "Bluetooth permission not granted: ${e.message}")
+            false
+        }
+        if (!adapterEnabled) {
             _connectionState.value = ConnectionState.Error("Bluetooth is disabled or not available")
             log("ERROR", "Bluetooth is disabled or not available")
             return@launch

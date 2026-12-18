@@ -1,11 +1,14 @@
 """System tray icon and balloon notifications for the Windows app."""
 
+import logging
 import os
 import sys
 from typing import Callable, Optional
 
 import pystray
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 
 def asset_path(name: str) -> str:
@@ -48,7 +51,13 @@ class TrayIcon:
             self._icon = pystray.Icon("realme buds", image, "realme buds", menu)
             self._icon.run_detached()
         except Exception:
+            logger.warning("Tray icon could not start; running without it", exc_info=True)
             self._icon = None  # no tray is better than a broken app
+
+    @property
+    def is_active(self) -> bool:
+        """True once the tray icon actually started."""
+        return self._icon is not None
 
     def stop(self) -> None:
         if self._icon is not None:

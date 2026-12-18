@@ -107,8 +107,8 @@ Windows (Python 3.10+):
     python -m venv .venv
     .venv\Scripts\activate
     pip install -r requirements.txt
-    python t200x_gui.py          # run from source
-    python build_exe.py          # build dist/Realme_Buds_T200x.exe
+    python t200x_min.py         # run from source
+    python -m PyInstaller --noconfirm --clean Realme_Buds_T200x_min.spec   # build the exe
 
 Android (JDK 17 + Android SDK, sdk.dir set in android-app/local.properties):
     cd android-app

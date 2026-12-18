@@ -5,7 +5,7 @@ a = Analysis(
     ['t200x_min.py'],
     pathex=[],
     binaries=[],
-    datas=[('fonts/Doto.ttf', 'fonts')],
+    datas=[('fonts/Doto.ttf', 'fonts'), ('app_icon.png', '.'), ('app_icon.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -235,7 +235,7 @@ fun MainScreen(
                         else -> selectedDevice?.let { viewModel.connectTo(it) }
                     }
                 },
-                enabled = isConnected || isConnecting || selectedDevice != null,
+                enabled = permissionsGranted && (isConnected || isConnecting || selectedDevice != null),
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
