@@ -13,6 +13,10 @@ import serial
 import serial.tools.list_ports
 
 
+# Desktop app version, shown in the status line (v1.4.0).
+APP_VERSION = "1.4.0"
+
+
 # ============================================================
 # PROTOCOL CONSTANTS
 # ============================================================

@@ -15,22 +15,29 @@ Pre-built standalone releases live in this repository:
 
 | Platform | File | Size | Notes |
 | :--- | :--- | :---: | :--- |
-| **Windows** | [`Realme_Buds_T200x.exe`](Realme_Buds_T200x.exe) | ~11 MB | Standalone portable `.exe` — no Python needed. Windows 10 & 11 (64-bit). |
+| **Windows** | [`Realme_Buds_T200x.exe`](Realme_Buds_T200x.exe) | ~30 MB | Standalone portable `.exe` — no Python needed. Windows 10 & 11 (64-bit). |
 | **Android** | [`Realme_Buds_Controller_min.apk`](Realme_Buds_Controller_min.apk) | ~8 MB | Native Kotlin + Jetpack Compose. Android 7.0 (API 24) through Android 16 (targetSdk 36). |
 
 ---
 
 ## Features
 
-Both apps are deliberately small. The whole surface is:
+Both apps are deliberately small and share the same feature set:
 
-- **Connect** to your earbuds over Bluetooth SPP/RFCOMM (the Windows app lists the Bluetooth COM ports with descriptions; the Android app picks from paired devices).
+- **Connect** to your earbuds over Bluetooth SPP/RFCOMM (the Windows app lists the Bluetooth COM ports with descriptions; the Android app lists paired devices).
+- **Remembered device** - the last port/device is pre-selected on launch, with a bounded auto-reconnect (60 s, 5 s → 30 s backoff) retrying it while the buds come back.
 - **Noise control** with three modes:
   - **Noise cancelling** — blocks ambient background noise
   - **Transparency** — passes surrounding voices and sound through
   - **Normal** — standard playback, no active filtering
 - **Game Mode** toggle for low-latency audio. It reflects the *confirmed* device state: if the buds don't acknowledge the command, the switch snaps back.
-- **Battery levels** for Left earbud, Right earbud, and the charging case, refreshed automatically every 8 seconds while connected (plus a manual refresh).
+- **Battery levels** for Left earbud, Right earbud, and the charging case, refreshed automatically every 8 seconds while connected (plus a manual refresh), with a charging indicator per device. A partial report never blanks the other devices.
+- **Activity log / protocol monitor** - color-coded `TX`/`RX` traffic with timestamps, capped at 200 lines.
+- **Low-battery notification** - one alert per device below 20%, re-armed at 25% (foreground only).
+- **Tray icon** (Windows only) - Show / Reconnect / Quit, with optional close-to-tray.
+- **Busy states** - every control disables while a command is in flight, and while disconnected.
+
+ANC and Game Mode show no confirmed state until you set them: the buds don't report their current mode, so the apps never guess.
 
 The UI takes its visual language from Nothing's design: pure black, white type, a single red accent, and the OFL-licensed [Doto](https://fonts.google.com/specimen/Doto) dot-matrix font.
 
@@ -62,15 +69,17 @@ flowchart LR
 
 1. Pair the buds with your PC: **Settings → Bluetooth & devices → Add device** (put the buds in pairing mode by holding the case button until the LED blinks).
 2. Download and double-click [`Realme_Buds_T200x.exe`](Realme_Buds_T200x.exe) — nothing to install.
-3. Pick your Bluetooth COM port from the dropdown and press **Connect**.
-4. Tap a noise mode, flip **Game Mode**, and read the battery numbers.
+3. Pick your Bluetooth COM port from the dropdown and press **CONNECT**.
+4. Use the noise buttons, toggle **Game mode**, and read the battery numbers; expand **Activity log** for raw traffic.
+5. A tray icon (Show / Reconnect / Quit) is always available. Set `"close_to_tray": true` or `"auto_connect": true` in `config.json` next to the exe to keep the app running when the window closes, or to reconnect on launch.
 
 ### Android
 
 1. Pair the buds in your phone's **Bluetooth settings**.
 2. Install [`Realme_Buds_Controller_min.apk`](Realme_Buds_Controller_min.apk) (allow *"Install from unknown sources"* if prompted).
-3. Open the app and grant the Bluetooth permission.
-4. Pick your earbuds from the device list and tap **Connect**.
+3. Open the app and grant the Bluetooth permission (Android 13+ also asks for notifications, for the low-battery alert).
+4. Tap your earbuds in the device list and press **CONNECT**.
+5. The last connected device is remembered and retried automatically on the next launch, while the app is open.
 
 > If the APK won't install over an older build, uninstall the old app first — a different signing key is the usual cause.
 
@@ -92,12 +101,14 @@ python t200x_min.py
 To produce the standalone executable:
 
 ```bat
-python -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name Realme_Buds_T200x_min --icon app_icon.ico ^
-  --add-data "fonts\Doto.ttf;fonts" t200x_min.py
+python -m PyInstaller --noconfirm --clean Realme_Buds_T200x_min.spec
 ```
 
-The build lands in `dist\Realme_Buds_T200x_min.exe`. The older, fuller GUI (`t200x_gui.py`, customtkinter-based) is still in the repo and builds with `build_exe.py`.
+The build lands in `dist\Realme_Buds_T200x_min.exe`. Tests:
+
+```bat
+python -m pytest tests/ -v
+```
 
 ### Android
 
@@ -123,26 +134,29 @@ On low-RAM machines the Gradle/Kotlin daemons can be killed mid-build; a single-
 
 ```text
 realme-buds/
-├─ t200x_min.py                  # Windows app (minimal Nothing-style GUI, tkinter)
-├─ t200x_core.py                 # Protocol, serial I/O, worker thread (shared core)
-├─ t200x_gui.py                  # Previous fuller GUI (customtkinter)
+├─ t200x_min.py                  # Windows app (tkinter, Nothing-style)
+├─ t200x_core.py                 # Protocol, serial I/O, worker thread
+├─ t200x_config.py               # config.json persistence
+├─ t200x_reconnect.py            # Bounded auto-reconnect backoff
+├─ t200x_tray.py                 # System tray icon + balloon notifications
 ├─ t200x_controller.py           # CLI menu alternative (+ ANC Alternate 0x04)
 ├─ run_t200x_controller.bat      # Double-click launcher for the CLI
-├─ build_exe.py                  # PyInstaller build script (legacy GUI)
-├─ Realme_Buds_T200x_min.spec    # PyInstaller spec (minimal app)
-├─ Realme_Buds_T200x.spec        # PyInstaller spec (legacy GUI)
+├─ Realme_Buds_T200x_min.spec    # PyInstaller spec (Windows app)
 ├─ Realme_Buds_T200x.exe         # Pre-built Windows app (tracked)
 ├─ Realme_Buds_Controller_min.apk # Pre-built Android app (tracked)
 ├─ fonts/Doto.ttf, fonts/OFL.txt # Dot-matrix UI font + license
-├─ config.json                   # Settings for the legacy GUI
-├─ requirements.txt              # pyserial, Pillow, customtkinter, pyinstaller
-├─ README.txt / INSTRUCTIONS.md  # Older notes and the step-by-step walkthrough
+├─ config.json                   # Saved settings (port, log, auto-connect, close-to-tray)
+├─ requirements.txt              # pyserial, Pillow, pystray, pyinstaller, pytest
+├─ tests/                        # pytest protocol/config/reconnect tests
+├─ README.txt / INSTRUCTIONS.md  # Plain-text notes and the step-by-step walkthrough
 └─ android-app/                  # Kotlin + Jetpack Compose app
    ├─ gradlew / gradlew.bat
    ├─ build.gradle.kts, settings.gradle.kts
    └─ app/src/main/java/com/example/realmebuds/
       ├─ MainActivity.kt, Navigation.kt
       ├─ bluetooth/BluetoothController.kt   # RFCOMM socket + serialised I/O
+      ├─ bluetooth/ReconnectPolicy.kt       # Bounded auto-reconnect backoff
+      ├─ bluetooth/NotificationHelper.kt    # Low-battery notification
       ├─ protocol/RealmeProtocol.kt        # OPPOv1 / Realme TL codec
       └─ ui/main/                          # Compose screen + view model
 ```
@@ -197,7 +211,8 @@ payload: [status] [count] [deviceType, levelByte] × count
 | **"No response received"** | The buds may be asleep in the case, claimed by another program, or you're on the wrong COM port. Take them out of the case and retry. |
 | **Android 12+ permission denied** | **Settings → Apps → RealmeBuds → Permissions → Bluetooth → Allow**. The app cannot re-prompt once denied. |
 | **Earbuds in use by Realme Link** | Only one app can hold the RFCOMM session. Force-close or disconnect Realme Link first. |
-| **Battery shows `--`** | The buds/case haven't reported yet, or the reported value is implausible. The case only reports while it has something to share. |
+| **Battery shows `--`** | That device hasn't reported since you connected; each device keeps its last good value. The case only reports while it has something to share. |
+| **No low-battery alert** | Windows: check notifications / Focus assist. Android 13+: allow notifications for the app. The alert only fires while the app is running. |
 
 ---
 

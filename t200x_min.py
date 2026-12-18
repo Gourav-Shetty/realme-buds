@@ -19,6 +19,7 @@ from datetime import datetime
 from t200x_config import config_path, load_config, save_config
 from t200x_core import (
     ANC_MODES,
+    APP_VERSION,
     BudsController,
     format_port_label,
     get_available_ports,
@@ -223,11 +224,18 @@ class App(tk.Tk):
         game.grid_columnconfigure(1, weight=1)
 
         # ------------------------------------------------- status + activity log
+        status_row = tk.Frame(self.root_frame, bg=BG)
+        status_row.grid(row=8, column=0, sticky="ew", pady=(14, 0))
+        status_row.grid_columnconfigure(0, weight=1)
         self.status = tk.Label(
-            self.root_frame, text="Ready", bg=BG, fg=MUTED, anchor="w",
+            status_row, text="Ready", bg=BG, fg=MUTED, anchor="w",
             font=("Segoe UI", 9),
         )
-        self.status.grid(row=8, column=0, sticky="w", pady=(14, 0))
+        self.status.grid(row=0, column=0, sticky="w")
+        tk.Label(
+            status_row, text=f"v{APP_VERSION}", bg=BG, fg=MUTED,
+            font=("Segoe UI", 9),
+        ).grid(row=0, column=1, sticky="e")
 
         self.log_toggle = tk.Button(
             self.root_frame, text="ACTIVITY LOG ▾", command=self._toggle_log,
