@@ -570,7 +570,9 @@ With the app connected on the phone and Layout Inspector (or a debug recompositi
 ```bash
 git add app/src/main/java/com/example/realmebuds/ui/main/MainScreen.kt docs/superpowers/measurements.md
 git commit -m "narrow recomposition scope and key the device list"
-```### Task 11: UX states, permissions, protocol monitor
+```
+
+### Task 11: UX states, permissions, protocol monitor
 
 **Files:**
 - Modify: `app/src/main/java/com/example/realmebuds/ui/main/MainScreen.kt`
