@@ -98,6 +98,7 @@ class App(tk.Tk):
         self.log_expanded = bool(self.config.get("show_logs"))
         self.log_lines: collections.deque = collections.deque(maxlen=200)
         # Auto-reconnect and low-battery alert state, owned by the UI thread.
+        self._reconnecting = False
         self._reconnect_after_id: str | None = None
         self._reconnect_start = 0.0
         self._reconnect_delays = retry_delays()
@@ -367,8 +368,9 @@ class App(tk.Tk):
     # --------------------------------------------------------------- reconnect
     def _start_reconnect(self) -> None:
         """Retry the connection for up to 60 s with a 5 s -> 30 s backoff."""
-        if self.connected or self._reconnect_after_id is not None:
+        if self.connected or self._reconnecting:
             return
+        self._reconnecting = True
         self._reconnect_start = time.time()
         self._reconnect_delays = retry_delays()
         self._set_last_action("Waiting for the buds...")
@@ -379,6 +381,7 @@ class App(tk.Tk):
         self._reconnect_after_id = self.after(int(delay * 1000), self._reconnect_tick)
 
     def _stop_reconnect(self) -> None:
+        self._reconnecting = False
         if self._reconnect_after_id is not None:
             self.after_cancel(self._reconnect_after_id)
             self._reconnect_after_id = None
@@ -386,18 +389,26 @@ class App(tk.Tk):
     def _reconnect_tick(self) -> None:
         """One retry: rescan, connect if a port is there, give up after 60 s."""
         self._reconnect_after_id = None
-        if self.connected:
+        if not self._reconnecting or self.connected:
             return
-        if time.time() - self._reconnect_start > RECONNECT_BUDGET:
-            self._set_last_action("Could not reconnect - is the buds case open?", ok=False)
-            self.tray.notify("realme buds", "Could not reconnect - is the buds case open?")
-            return
-        self._refresh_ports()  # the scan result feeds the next tick
+        # Scan synchronously so the attempt sees the list just read; this runs
+        # at most a handful of times during one bounded reconnect.
+        self._apply_ports(get_available_ports())
         port = self._selected_port()
         if port and not self.busy:
             self._set_busy(True)
             self._set_last_action(f"Reconnecting to {port}...")
             self.core.connect(port)
+            return  # the connection event decides what happens next
+        self._reconnect_after_attempt()
+
+    def _reconnect_after_attempt(self) -> None:
+        """Give up once the budget is spent (checked after the attempt), else retry."""
+        if time.time() - self._reconnect_start > RECONNECT_BUDGET:
+            self._stop_reconnect()
+            self._set_last_action("Could not reconnect - is the buds case open?", ok=False)
+            self.tray.notify("realme buds", "Could not reconnect - is the buds case open?")
+            return
         self._schedule_reconnect()
 
     def _send_anc(self, key: str) -> None:
@@ -437,11 +448,13 @@ class App(tk.Tk):
             self.connect_btn["text"] = "DISCONNECT" if connected else "CONNECT"
             if error:
                 self._set_last_action(f"Connection failed: {error}", ok=False)
+                if self._reconnecting:
+                    self._reconnect_after_attempt()
             elif connected:
                 self._set_last_action(f"Connected to {port}")
                 self.config["last_port"] = port
                 self._save_config()
-                if self._reconnect_after_id is not None:
+                if self._reconnecting:
                     self._stop_reconnect()
                     self.tray.notify("realme buds", "Reconnected")
             else:
