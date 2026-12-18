@@ -179,11 +179,140 @@ object RealmeProtocol {
         )
     }
 
+    // ------------------------------------------------------------ frame parsing
+
+    /** One inner TL packet: command, transfer id and payload. */
+    private data class TlFrame(val command: Int, val transferId: Int, val payload: ByteArray)
+
+    /**
+     * Splits raw received bytes into inner Realme TL frames.
+     *
+     * Each OPPOv1 frame is `AA | varint length | flags | reserved | inner` and
+     * each inner packet is `command (2 LE) | transfer ID | payload length (2 LE) | payload`.
+     * Noise and truncated frames are skipped, so a battery notification that
+     * arrives next to a command ack still yields both frames.
+     *
+     * Mirrors `parse_tl_frames()` in `t200x_core.py`.
+     */
+    private fun parseTlFrames(data: ByteArray): List<TlFrame> {
+        val frames = mutableListOf<TlFrame>()
+        var i = 0
+        while (i < data.size) {
+            if (data[i] != 0xAA.toByte()) {
+                i++
+                continue
+            }
+
+            // Decode the 7-bit variable-length frame length.
+            var frameLength = 0
+            var shift = 0
+            var j = i + 1
+            var lengthComplete = false
+            while (j < data.size) {
+                val byte = data[j].toInt() and 0xFF
+                j++
+                frameLength = frameLength or ((byte and 0x7F) shl shift)
+                shift += 7
+                if ((byte and 0x80) == 0) {
+                    lengthComplete = true
+                    break
+                }
+            }
+            if (!lengthComplete) break // no complete length: nothing after this can parse
+
+            // The whole OPPOv1 frame (flags, reserved, inner) must be present.
+            if (frameLength < 2 || j + frameLength > data.size) {
+                i++
+                continue
+            }
+            // Only single frames (flags 0x00) carry a plain TL packet.
+            if (data[j] != 0x00.toByte()) {
+                i++
+                continue
+            }
+            val inner = j + 2
+
+            // 5-byte TL header: command(2), transfer ID(1), payload length(2).
+            if (inner + 5 > data.size) {
+                i++
+                continue
+            }
+            val command = (data[inner].toInt() and 0xFF) or ((data[inner + 1].toInt() and 0xFF) shl 8)
+            val transferId = data[inner + 2].toInt() and 0xFF
+            val payloadLength = (data[inner + 3].toInt() and 0xFF) or ((data[inner + 4].toInt() and 0xFF) shl 8)
+            val end = inner + 5 + payloadLength
+            // The TL payload must fit inside its own wrapper frame; a frame whose
+            // wrapper length disagrees with its TL length is skipped rather than
+            // swallowing bytes from the next frame.
+            if (end > j + frameLength) {
+                i++
+                continue
+            }
+
+            frames.add(TlFrame(command, transferId, data.copyOfRange(inner + 5, end)))
+            i = end
+        }
+        return frames
+    }
+
+    /**
+     * Payload of the first frame answering [command] with [transferId].
+     *
+     * Matching on both the command and the transfer id keeps a stale ack or an
+     * asynchronous battery notification from confirming an unrelated request.
+     * Mirrors `find_response()` in `t200x_core.py`.
+     */
+    fun findResponse(data: ByteArray, command: Int, transferId: Int): ByteArray? {
+        for (frame in parseTlFrames(data)) {
+            if (frame.command == command && frame.transferId == transferId) return frame.payload
+        }
+        return null
+    }
+
+    // ----------------------------------------------------------------- battery
+
     /**
      * Parsed battery levels, percentages in `0..100`, `null` when absent or
-     * rejected as implausible.
+     * rejected as implausible, plus the per-device charging flags (bit 7 of
+     * the level byte, surfaced instead of discarded).
      */
-    data class BatteryStatus(val left: Int?, val right: Int?, val case: Int?)
+    data class BatteryStatus(
+        val left: Int?,
+        val right: Int?,
+        val case: Int?,
+        val chargingLeft: Boolean = false,
+        val chargingRight: Boolean = false,
+        val chargingCase: Boolean = false
+    )
+
+    /**
+     * Accumulated per-device battery state: the last good level and charging
+     * flag for each of left / right / case, `null` / `false` until a device
+     * ever reports.
+     */
+    data class BatteryState(
+        val left: Int?,
+        val right: Int?,
+        val case: Int?,
+        val chargingLeft: Boolean,
+        val chargingRight: Boolean,
+        val chargingCase: Boolean
+    ) {
+        /**
+         * Per device: take the update's value when it reported one, else keep
+         * the current one; take the charging flag only for devices present in
+         * the update, so a partial frame never clears or leaks another
+         * device's flag. Mirrors `merge_battery()` in `t200x_core.py`.
+         */
+        fun mergedWith(update: BatteryStatus): BatteryState = BatteryState(
+            left = update.left ?: left,
+            right = update.right ?: right,
+            case = update.case ?: case,
+            chargingLeft = if (update.left != null) update.chargingLeft else chargingLeft,
+            chargingRight = if (update.right != null) update.chargingRight else chargingRight,
+            chargingCase = if (update.case != null) update.chargingCase else chargingCase
+        )
+    }
 
     /**
      * Scans a received frame for a battery report (cmd 0x0106):
@@ -215,23 +344,28 @@ object RealmeProtocol {
                 var left: Int? = null
                 var right: Int? = null
                 var case: Int? = null
+                var chargingLeft = false
+                var chargingRight = false
+                var chargingCase = false
                 var pos = i + 11
                 for (d in 0 until count) {
                     if (pos + 1 >= data.size) break
                     val devId = data[pos].toInt() and 0xFF
                     // Bit 7 = charging flag, low 7 bits = percent (official BatteryInfo).
-                    val pct = data[pos + 1].toInt() and 0x7F
+                    val raw = data[pos + 1].toInt() and 0xFF
+                    val pct = raw and 0x7F
+                    val charging = (raw and 0x80) != 0
                     pos += 2
                     // Values above 100 in the low bits are still nonsense.
                     if (pct > 100) continue
                     when (devId) {
-                        0x01 -> left = pct
-                        0x02 -> right = pct
-                        0x03 -> case = pct
+                        0x01 -> { left = pct; chargingLeft = charging }
+                        0x02 -> { right = pct; chargingRight = charging }
+                        0x03 -> { case = pct; chargingCase = charging }
                     }
                 }
                 if (left != null || right != null || case != null) {
-                    return BatteryStatus(left, right, case)
+                    return BatteryStatus(left, right, case, chargingLeft, chargingRight, chargingCase)
                 }
             }
         }

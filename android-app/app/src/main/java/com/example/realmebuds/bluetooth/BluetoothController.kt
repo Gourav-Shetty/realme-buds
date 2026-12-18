@@ -12,7 +12,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,7 +72,12 @@ class BluetoothController(private val context: Context) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
 
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    /**
+     * Owns every coroutine this controller starts. A [SupervisorJob] keeps one
+     * failed transaction (or command) from cancelling the others, and
+     * [shutdown] cancels the whole scope when the ViewModel goes away.
+     */
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
      * Serialises every write+read pair on the single shared RFCOMM socket.
@@ -110,6 +117,22 @@ class BluetoothController(private val context: Context) {
 
     private val _batteryCase = MutableStateFlow<Int?>(null)
     val batteryCase: StateFlow<Int?> = _batteryCase.asStateFlow()
+
+    private val _batteryChargingLeft = MutableStateFlow(false)
+    val batteryChargingLeft: StateFlow<Boolean> = _batteryChargingLeft.asStateFlow()
+
+    private val _batteryChargingRight = MutableStateFlow(false)
+    val batteryChargingRight: StateFlow<Boolean> = _batteryChargingRight.asStateFlow()
+
+    private val _batteryChargingCase = MutableStateFlow(false)
+    val batteryChargingCase: StateFlow<Boolean> = _batteryChargingCase.asStateFlow()
+
+    /**
+     * Last good per-device battery state. Partial frames merge into it, so a
+     * frame reporting only the case never blanks the earbuds. Guarded by
+     * [ioMutex] like every other transaction-side field.
+     */
+    private var batteryState = RealmeProtocol.BatteryState(null, null, null, false, false, false)
 
     private var batteryPollJob: Job? = null
 
@@ -158,94 +181,97 @@ class BluetoothController(private val context: Context) {
         }
     }
 
+    /**
+     * Starts a connect attempt and returns its [Job] so callers can await the
+     * outcome (auto-reconnect joins it before retrying).
+     */
     @SuppressLint("MissingPermission")
-    fun connect(address: String) {
+    fun connect(address: String): Job = scope.launch {
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
             _connectionState.value = ConnectionState.Error("Bluetooth is disabled or not available")
             log("ERROR", "Bluetooth is disabled or not available")
-            return
+            return@launch
         }
 
-        scope.launch {
-            // Tear down any previous session without racing in-flight transactions.
-            ioMutex.withLock { disconnectInternal(silent = true) }
+        // Tear down any previous session without racing in-flight transactions.
+        ioMutex.withLock { disconnectInternal(silent = true) }
 
-            val device: BluetoothDevice = try {
-                adapter.getRemoteDevice(address)
+        val device: BluetoothDevice = try {
+            adapter.getRemoteDevice(address)
+        } catch (e: Exception) {
+            _connectionState.value = ConnectionState.Error("Invalid device address: $address")
+            log("ERROR", "Invalid device address: $address")
+            return@launch
+        }
+
+        val deviceName = try { device.name ?: address } catch (e: SecurityException) { address }
+        _connectionState.value = ConnectionState.Connecting(deviceName)
+        log("INFO", "Connecting to $deviceName ($address)...")
+
+        try {
+            // Try standard SPP RFCOMM socket first, insecure RFCOMM as fallback.
+            val newSocket: BluetoothSocket = try {
+                device.createRfcommSocketToServiceRecord(SPP_UUID)
             } catch (e: Exception) {
-                _connectionState.value = ConnectionState.Error("Invalid device address: $address")
-                log("ERROR", "Invalid device address: $address")
-                return@launch
+                try {
+                    device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+                } catch (e2: Exception) {
+                    failConnect(deviceName, "could not create an RFCOMM socket")
+                    return@launch
+                }
             }
 
-            val deviceName = try { device.name ?: address } catch (e: SecurityException) { address }
-            _connectionState.value = ConnectionState.Connecting(deviceName)
-            log("INFO", "Connecting to $deviceName ($address)...")
+            // Published under the lock like every other socket access, and
+            // before connecting so a concurrent disconnect() can close it.
+            ioMutex.withLock { socket = newSocket }
 
-            try {
-                // Try standard SPP RFCOMM socket first, insecure RFCOMM as fallback.
-                val newSocket: BluetoothSocket = try {
-                    device.createRfcommSocketToServiceRecord(SPP_UUID)
-                } catch (e: Exception) {
-                    try {
-                        device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
-                    } catch (e2: Exception) {
-                        failConnect(deviceName, "could not create an RFCOMM socket")
-                        return@launch
-                    }
+            when (val outcome = connectWithTimeout(newSocket)) {
+                ConnectOutcome.Success -> Unit
+                ConnectOutcome.TimedOut -> {
+                    failConnect(
+                        deviceName,
+                        "connection timed out after ${CONNECT_TIMEOUT_MS / 1000} seconds — " +
+                            "make sure the earbuds are in range and not connected elsewhere"
+                    )
+                    return@launch
                 }
-
-                // Published before connecting so a concurrent disconnect() can close it.
-                socket = newSocket
-
-                when (val outcome = connectWithTimeout(newSocket)) {
-                    ConnectOutcome.Success -> Unit
-                    ConnectOutcome.TimedOut -> {
-                        failConnect(
-                            deviceName,
-                            "connection timed out after ${CONNECT_TIMEOUT_MS / 1000} seconds — " +
-                                "make sure the earbuds are in range and not connected elsewhere"
-                        )
-                        return@launch
-                    }
-                    is ConnectOutcome.Failed -> {
-                        failConnect(deviceName, outcome.reason)
-                        return@launch
-                    }
+                is ConnectOutcome.Failed -> {
+                    failConnect(deviceName, outcome.reason)
+                    return@launch
                 }
-
-                // The user may have disconnected (or started another connect)
-                // while the socket was negotiating — bail out and release it.
-                // Publication of the streams + startup drain happens under the
-                // same mutex as every write+read, so a command issued the
-                // instant we go Connected can never race the drain.
-                val ready = ioMutex.withLock {
-                    if (socket !== newSocket || _connectionState.value !is ConnectionState.Connecting) {
-                        closeQuietly(newSocket)
-                        false
-                    } else {
-                        outputStream = newSocket.outputStream
-                        inputStream = newSocket.inputStream
-
-                        _connectionState.value = ConnectionState.Connected(deviceName, address)
-                        log("INFO", "Connected to $deviceName successfully!")
-
-                        // Drain initial startup bytes
-                        delay(400)
-                        drainStartupTraffic()
-                        true
-                    }
-                }
-                if (!ready) return@launch
-
-                if (_connectionState.value is ConnectionState.Connected) {
-                    startBatteryPolling()
-                }
-
-            } catch (e: Exception) {
-                failConnect(deviceName, e.message ?: "unexpected ${e.javaClass.simpleName}")
             }
+
+            // The user may have disconnected (or started another connect)
+            // while the socket was negotiating — bail out and release it.
+            // Publication of the streams + startup drain happens under the
+            // same mutex as every write+read, so a command issued the
+            // instant we go Connected can never race the drain.
+            val ready = ioMutex.withLock {
+                if (socket !== newSocket || _connectionState.value !is ConnectionState.Connecting) {
+                    closeQuietly(newSocket)
+                    false
+                } else {
+                    outputStream = newSocket.outputStream
+                    inputStream = newSocket.inputStream
+
+                    _connectionState.value = ConnectionState.Connected(deviceName, address)
+                    log("INFO", "Connected to $deviceName successfully!")
+
+                    // Drain initial startup bytes
+                    delay(400)
+                    drainStartupTraffic()
+                    true
+                }
+            }
+            if (!ready) return@launch
+
+            if (_connectionState.value is ConnectionState.Connected) {
+                startBatteryPolling()
+            }
+
+        } catch (e: Exception) {
+            failConnect(deviceName, e.message ?: "unexpected ${e.javaClass.simpleName}")
         }
     }
 
@@ -298,6 +324,19 @@ class BluetoothController(private val context: Context) {
         }
     }
 
+    /**
+     * Terminal teardown for the whole controller: stops the battery poll,
+     * closes the socket and cancels [scope], so no coroutine outlives the
+     * ViewModel. Called from `MainScreenViewModel.onCleared()`.
+     */
+    fun shutdown() {
+        batteryPollJob?.cancel()
+        // Closing the socket unblocks any wedged write/read; the scope cancel
+        // then stops the coroutines that were waiting on it.
+        closeQuietly(socket)
+        scope.cancel()
+    }
+
     private fun disconnectInternal(silent: Boolean = false) {
         batteryPollJob?.cancel()
         batteryPollJob = null
@@ -318,6 +357,10 @@ class BluetoothController(private val context: Context) {
         _batteryLeft.value = null
         _batteryRight.value = null
         _batteryCase.value = null
+        _batteryChargingLeft.value = false
+        _batteryChargingRight.value = false
+        _batteryChargingCase.value = false
+        batteryState = RealmeProtocol.BatteryState(null, null, null, false, false, false)
 
         if (!silent) {
             log("INFO", "Disconnected from device")
@@ -395,7 +438,7 @@ class BluetoothController(private val context: Context) {
     fun setGameMode(enabled: Boolean) {
         scope.launch {
             val desc = "Game Mode ${if (enabled) "ON" else "OFF"}"
-            val resp = executeTransaction(desc) { id ->
+            val resp = executeTransaction(desc, RealmeProtocol.CMD_SWITCH) { id ->
                 RealmeProtocol.makeGameModePacket(enabled, id)
             }
             if (resp != null) {
@@ -408,7 +451,7 @@ class BluetoothController(private val context: Context) {
     fun setAncMode(mode: RealmeProtocol.AncMode) {
         scope.launch {
             val desc = "ANC: ${mode.displayName}"
-            val resp = executeTransaction(desc) { id ->
+            val resp = executeTransaction(desc, RealmeProtocol.CMD_NOISE) { id ->
                 RealmeProtocol.makeAncPacket(mode.value, id)
             }
             if (resp != null) {
@@ -436,20 +479,25 @@ class BluetoothController(private val context: Context) {
     }
 
     private suspend fun queryBatteryInternal() {
-        executeTransaction("Battery Query") { id ->
+        executeTransaction("Battery Query", RealmeProtocol.CMD_BATTERY) { id ->
             RealmeProtocol.makeBatteryQueryPacket(id)
         }
     }
 
     /**
      * Runs one full transaction — build the packet with the current transfer
-     * id, write it, read the response — atomically behind [ioMutex], so a
-     * battery poll can never overlap a user command on the shared socket.
+     * id, write it, read until the matching ack — atomically behind
+     * [ioMutex], so a battery poll can never overlap a user command on the
+     * shared socket.
      *
-     * @return the raw response, or `null` when not connected / no answer.
+     * @param command the TL command being sent; its response is expected as
+     *   `command | 0x8000` echoed with the transfer id used in the request.
+     * @return the matched response payload, or `null` when not connected / no
+     *   matching answer.
      */
     private suspend fun executeTransaction(
         description: String,
+        command: Int,
         buildPacket: (transferId: Int) -> ByteArray
     ): ByteArray? {
         if (_connectionState.value !is ConnectionState.Connected) {
@@ -462,18 +510,26 @@ class BluetoothController(private val context: Context) {
                 log("ERROR", "Cannot send [$description]: Not connected")
                 return@withLock null
             }
-            val packet = buildPacket(transferId)
+            val id = transferId
+            val packet = buildPacket(id)
             log("TX", "[$description] ${packet.toHexString()}")
-            sendPacketInternal(packet)
+            sendPacketInternal(packet, expectedCommand = command or 0x8000, expectedId = id)
         }
     }
 
     /**
-     * Writes [packet] and waits for its response. Must be called while
-     * holding [ioMutex]; guards against a null/closed stream and against
+     * Writes [packet] and reads until a frame answering [expectedCommand] with
+     * [expectedId] arrives (or the response timeout expires). Must be called
+     * while holding [ioMutex]; guards against a null/closed stream and against
      * writing after a disconnect.
+     *
+     * Stale acks and battery notifications never confirm the request, and
+     * every non-empty read is still offered to the battery parser so an
+     * asynchronous battery frame is not lost while waiting for the ack.
+     *
+     * @return the matching payload, or `null` on timeout / I/O error.
      */
-    private fun sendPacketInternal(packet: ByteArray): ByteArray? {
+    private fun sendPacketInternal(packet: ByteArray, expectedCommand: Int, expectedId: Int): ByteArray? {
         if (_connectionState.value !is ConnectionState.Connected) return null
         val out = outputStream ?: return null
         val stream = inputStream ?: return null
@@ -489,26 +545,55 @@ class BluetoothController(private val context: Context) {
                 transferId = (transferId + 1) and 0xFF
             }
 
-            val resp = readResponse(stream)
-            if (resp.isNotEmpty()) {
-                log("RX", resp.toHexString())
-                val battery = RealmeProtocol.parseBatteryResponse(resp)
-                if (battery != null) {
-                    _batteryLeft.value = battery.left
-                    _batteryRight.value = battery.right
-                    _batteryCase.value = battery.case
-                    val caseStr = if ((battery.case ?: 0) > 0) "${battery.case}%" else "--"
-                    log("BATTERY", "🎧 L: ${battery.left ?: "--"}% | 🎧 R: ${battery.right ?: "--"}% | 🔋 Case: $caseStr")
-                }
-                resp
-            } else {
-                log("WARN", "No response received within timeout.")
-                null
+            val match = readMatchingResponse(stream, expectedCommand, expectedId)
+            if (match == null) {
+                log("WARN", "No response matching the request within timeout.")
             }
+            match
         } catch (e: IOException) {
             log("ERROR", "Bluetooth I/O error: ${e.message ?: "connection lost"}")
             disconnectInternal()
             null
         }
+    }
+
+    /**
+     * Reads until [RealmeProtocol.findResponse] finds a frame answering
+     * [expectedCommand] with [expectedId], or [RESPONSE_TIMEOUT_MS] expires.
+     *
+     * Each non-empty chunk is logged and offered to the battery parser before
+     * matching, so a battery notification arriving next to the ack still
+     * updates the battery flows.
+     */
+    private fun readMatchingResponse(stream: InputStream, expectedCommand: Int, expectedId: Int): ByteArray? {
+        val data = ByteArrayOutputStream()
+        val deadline = System.currentTimeMillis() + RESPONSE_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val chunk = readResponse(stream, timeoutMs = deadline - System.currentTimeMillis())
+            if (chunk.isEmpty()) break
+            data.write(chunk)
+            log("RX", chunk.toHexString())
+            handleBatteryData(chunk)
+            RealmeProtocol.findResponse(data.toByteArray(), expectedCommand, expectedId)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Merges a parsed battery report into [batteryState] and publishes the
+     * level and charging flows. A partial frame only touches the devices it
+     * reports; the others keep their last good values and flags.
+     */
+    private fun handleBatteryData(data: ByteArray) {
+        val update = RealmeProtocol.parseBatteryResponse(data) ?: return
+        batteryState = batteryState.mergedWith(update)
+        _batteryLeft.value = batteryState.left
+        _batteryRight.value = batteryState.right
+        _batteryCase.value = batteryState.case
+        _batteryChargingLeft.value = batteryState.chargingLeft
+        _batteryChargingRight.value = batteryState.chargingRight
+        _batteryChargingCase.value = batteryState.chargingCase
+        val caseStr = if ((batteryState.case ?: 0) > 0) "${batteryState.case}%" else "--"
+        log("BATTERY", "🎧 L: ${batteryState.left ?: "--"}% | 🎧 R: ${batteryState.right ?: "--"}% | 🔋 Case: $caseStr")
     }
 }

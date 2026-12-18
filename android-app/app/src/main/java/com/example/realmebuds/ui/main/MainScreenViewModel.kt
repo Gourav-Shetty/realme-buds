@@ -38,6 +38,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     val batteryLeft: StateFlow<Int?> = bluetoothController.batteryLeft
     val batteryRight: StateFlow<Int?> = bluetoothController.batteryRight
     val batteryCase: StateFlow<Int?> = bluetoothController.batteryCase
+    val batteryChargingLeft: StateFlow<Boolean> = bluetoothController.batteryChargingLeft
+    val batteryChargingRight: StateFlow<Boolean> = bluetoothController.batteryChargingRight
+    val batteryChargingCase: StateFlow<Boolean> = bluetoothController.batteryChargingCase
 
     // ------------------------------------------------------------------
     // UI-only state (derived from the Bluetooth layer, never replaces it)
@@ -193,6 +196,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     override fun onCleared() {
         super.onCleared()
-        bluetoothController.disconnect()
+        // Terminal teardown: closes the socket and cancels the controller's
+        // whole coroutine scope, so nothing outlives the ViewModel.
+        bluetoothController.shutdown()
     }
 }
