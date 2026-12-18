@@ -6,12 +6,14 @@ for both earbuds and the case. Uses t200x_core.py for all protocol work.
 Run: python t200x_min.py
 """
 
+import collections
 import ctypes
 import os
 import queue
 import sys
 import threading
 import tkinter as tk
+from datetime import datetime
 
 from t200x_config import config_path, load_config, save_config
 from t200x_core import (
@@ -28,6 +30,10 @@ FG = "#FFFFFF"
 MUTED = "#8A8A8A"
 LINE = "#2A2A2A"
 RED = "#D71921"
+
+# Only these log levels get their own colour; INFO/WARN stay plain white.
+LOG_TAGS = ("TX", "RX", "ERROR", "SUCCESS")
+LOG_FONT = ("Consolas", 8)
 
 ANC_BUTTONS = [
     ("Noise cancelling", "noise_cancelling"),
@@ -65,18 +71,29 @@ class App(tk.Tk):
         self.resizable(False, False)
         DOT = load_dot_font()
 
+        icon = os.path.join(bundle_dir(), "app_icon.ico")
+        if os.path.exists(icon):
+            try:
+                self.iconbitmap(icon)
+            except Exception:
+                pass
+
         self.core = BudsController()
         self.events: queue.Queue = queue.Queue()
         self.ports: list[dict] = []
         self._ports_initial = False
         self.connected = False
+        self.busy = False
         self.game_on = False
         self.config = load_config(config_path())
+        self.log_expanded = bool(self.config.get("show_logs"))
+        self.log_lines: collections.deque = collections.deque(maxlen=200)
 
         self.core.on_connection_change = lambda c, p, e: self.events.put(("conn", c, p, e))
         self.core.on_state_change = lambda g, a: self.events.put(("state", g, a))
         self.core.on_battery_change = lambda l, r, c, cl, cr, cc: self.events.put(("battery", l, r, c, cl, cr, cc))
         self.core.on_command_result = lambda a, ok, d: self.events.put(("result", a, ok, d))
+        self.core.on_packet_log = lambda level, msg, raw: self.events.put(("log", level, msg))
 
         self._build()
         self._refresh_ports(initial=True)
@@ -85,7 +102,7 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- widgets
     def _caption(self, parent: tk.Widget, text: str) -> tk.Label:
-        return tk.Label(parent, text=text.upper(), bg=BG, fg=MUTED, font=("Segoe UI", 8))
+        return tk.Label(parent, text=text.upper(), bg=BG, fg=MUTED, font=("Segoe UI", 9))
 
     def _divider(self) -> None:
         tk.Frame(self.root_frame, bg=LINE, height=1).grid(sticky="ew", pady=(14, 0))
@@ -113,8 +130,9 @@ class App(tk.Tk):
 
         self.connect_btn = tk.Button(
             header, text="CONNECT", command=self._toggle_connection,
-            bg=FG, fg=BG, activebackground=MUTED, activeforeground=BG, bd=0,
+            bg=FG, fg=BG, activebackground=LINE, activeforeground=FG, bd=0,
             padx=14, pady=4, font=("Segoe UI", 9, "bold"),
+            disabledforeground=MUTED,
         )
         self.connect_btn.grid(row=0, column=4)
 
@@ -135,14 +153,15 @@ class App(tk.Tk):
             caption_row = tk.Frame(battery, bg=BG)
             caption_row.grid(row=1, column=i * 2, sticky="w")
             self._caption(caption_row, caption).grid(row=0, column=0)
-            dot = tk.Label(caption_row, text="", bg=BG, fg=RED, font=("Segoe UI", 8))
+            dot = tk.Label(caption_row, text="", bg=BG, fg=RED, font=("Segoe UI", 9))
             dot.grid(row=0, column=1, padx=(4, 0))
             self.battery_dots[key] = dot
-        tk.Button(
-            battery, text="↻", command=self.core.query_battery,
-            bg=BG, fg=MUTED, activebackground=BG, activeforeground=FG, bd=0,
-            font=("Segoe UI", 12), padx=8,
-        ).grid(row=0, column=7, padx=(18, 0))
+        self.battery_btn = tk.Button(
+            battery, text="↻", command=self._refresh_battery,
+            bg=BG, fg=MUTED, activebackground=LINE, activeforeground=FG, bd=0,
+            font=("Segoe UI", 12), padx=8, disabledforeground=MUTED,
+        )
+        self.battery_btn.grid(row=0, column=7, padx=(18, 0))
 
         self._divider()
 
@@ -153,10 +172,10 @@ class App(tk.Tk):
         self.anc_buttons: dict[str, tk.Button] = {}
         for i, (label, key) in enumerate(ANC_BUTTONS):
             button = tk.Button(
-                noise, text=label.upper(), command=lambda k=key: self.core.set_anc(k),
+                noise, text=label.upper(), command=lambda k=key: self._send_anc(k),
                 bg=BG, fg=FG, activebackground=LINE, activeforeground=FG, bd=1,
-                relief="solid", highlightthickness=0, padx=12, pady=6,
-                font=("Segoe UI", 8, "bold"),
+                relief="solid", highlightthickness=0, padx=14, pady=7,
+                font=("Segoe UI", 9, "bold"), disabledforeground=MUTED,
             )
             button.configure(highlightbackground=LINE)
             button.grid(row=0, column=i, padx=(0 if i == 0 else 8, 0))
@@ -172,15 +191,50 @@ class App(tk.Tk):
             game, text="OFF", command=self._toggle_game,
             bg=BG, fg=MUTED, activebackground=LINE, activeforeground=FG, bd=1,
             relief="solid", highlightthickness=0, padx=16, pady=4,
-            font=("Segoe UI", 8, "bold"),
+            font=("Segoe UI", 9, "bold"), disabledforeground=MUTED,
         )
         self.game_btn.configure(highlightbackground=LINE)
         self.game_btn.grid(row=0, column=1, sticky="e")
         game.grid_columnconfigure(1, weight=1)
 
-        # ---------------------------------------------------------------- hint
-        self.hint = tk.Label(self.root_frame, text=" ", bg=BG, fg=RED, font=("Segoe UI", 8))
-        self.hint.grid(row=8, column=0, sticky="w", pady=(14, 0))
+        # ------------------------------------------------- status + activity log
+        self.status = tk.Label(
+            self.root_frame, text="Ready", bg=BG, fg=MUTED, anchor="w",
+            font=("Segoe UI", 9),
+        )
+        self.status.grid(row=8, column=0, sticky="w", pady=(14, 0))
+
+        self.log_toggle = tk.Button(
+            self.root_frame, text="ACTIVITY LOG ▾", command=self._toggle_log,
+            bg=BG, fg=MUTED, activebackground=LINE, activeforeground=FG, bd=0,
+            font=("Segoe UI", 9), padx=0, pady=0, anchor="w",
+        )
+        self.log_toggle.grid(row=9, column=0, sticky="w", pady=(14, 0))
+
+        self.log_frame = tk.Frame(self.root_frame, bg=BG)
+        self.log_frame.grid(row=10, column=0, sticky="ew", pady=(8, 0))
+        self.log_frame.grid_columnconfigure(0, weight=1)
+
+        self.log_text = tk.Text(
+            self.log_frame, height=8, width=1, bg=BG, fg=FG, bd=0,
+            highlightthickness=0, font=LOG_FONT, state="disabled",
+            padx=0, pady=0,
+        )
+        self.log_text.grid(row=0, column=0, sticky="ew")
+        self.log_text.tag_configure("TX", foreground=MUTED)
+        self.log_text.tag_configure("RX", foreground=FG)
+        self.log_text.tag_configure("ERROR", foreground=RED)
+        self.log_text.tag_configure("SUCCESS", foreground=FG, font=("Consolas", 8, "bold"))
+
+        self.log_clear = tk.Button(
+            self.log_frame, text="CLEAR", command=self._clear_log,
+            bg=BG, fg=MUTED, activebackground=LINE, activeforeground=FG, bd=0,
+            font=("Segoe UI", 9), padx=0, pady=0,
+        )
+        self.log_clear.grid(row=1, column=0, sticky="e", pady=(8, 0))
+
+        self._apply_log_visibility()
+        self._sync_controls()
 
     # ---------------------------------------------------------------- helpers
     def _refresh_ports(self, initial: bool = False) -> None:
@@ -203,7 +257,7 @@ class App(tk.Tk):
         chosen = next((format_port_label(p) for p in self.ports if p["device"] == preferred), labels[0])
         self.port_var.set(chosen)
         if initial and not self.ports:
-            self.hint["text"] = "No COM ports found - pair the buds first."
+            self._set_last_action("No COM ports found - pair the buds first.", ok=False)
 
     def _selected_port(self) -> str:
         label = self.port_var.get()
@@ -212,17 +266,90 @@ class App(tk.Tk):
                 return port["device"]
         return ""
 
+    def _set_busy(self, busy: bool) -> None:
+        """Flag a command in flight so every device control is disabled."""
+        self.busy = busy
+        self._sync_controls()
+
+    def _sync_controls(self) -> None:
+        """Device controls are live only while connected and idle; connect stays usable."""
+        live = self.connected and not self.busy
+        for button in (*self.anc_buttons.values(), self.game_btn, self.battery_btn):
+            button.configure(state="normal" if live else "disabled")
+        self.connect_btn.configure(state="disabled" if self.busy else "normal")
+        for label in self.battery_labels.values():
+            label.configure(fg=FG if self.connected else MUTED)
+
+    def _set_last_action(self, text: str, ok: bool = True) -> None:
+        """Show the last action under the controls, stamped and coloured by outcome."""
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.status.configure(text=f"{stamp}  {text}", fg=MUTED if ok else RED)
+
+    def _append_log(self, level: str, message: str) -> None:
+        """Append one core log line and keep the widget at the deque's 200-line cap."""
+        self.log_lines.append((level, message))
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message + "\n", *((level,) if level in LOG_TAGS else ()))
+        line_count = int(self.log_text.index("end-1c").split(".")[0])
+        if line_count - 1 > self.log_lines.maxlen:
+            self.log_text.delete("1.0", f"{line_count - self.log_lines.maxlen}.0")
+        self.log_text.configure(state="disabled")
+        self.log_text.see("end")
+
+    def _clear_log(self) -> None:
+        self.log_lines.clear()
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _toggle_log(self) -> None:
+        self.log_expanded = not self.log_expanded
+        self._apply_log_visibility()
+        self.config["show_logs"] = self.log_expanded
+        save_config(config_path(), self.config)
+
+    def _apply_log_visibility(self) -> None:
+        if self.log_expanded:
+            self.log_frame.grid()
+            self.log_toggle.configure(text="ACTIVITY LOG ▴")
+        else:
+            self.log_frame.grid_remove()
+            self.log_toggle.configure(text="ACTIVITY LOG ▾")
+
     def _toggle_connection(self) -> None:
+        if self.busy:
+            return
         if self.connected:
+            self._set_busy(True)
             self.core.disconnect()
         else:
             port = self._selected_port()
             if port:
-                self.hint["text"] = " "
+                self._set_busy(True)
+                self._set_last_action(f"Connecting to {port}...")
                 self.core.connect(port)
+            else:
+                self._set_last_action("Select a COM port first.", ok=False)
+
+    def _send_anc(self, key: str) -> None:
+        if self.busy or not self.connected:
+            return
+        self._set_busy(True)
+        self.core.set_anc(key)
 
     def _toggle_game(self) -> None:
-        self.core.set_game_mode(not self.game_on)
+        if self.busy or not self.connected:
+            return
+        enabled = not self.game_on
+        self._set_busy(True)
+        self.core.set_game_mode(enabled)
+        self._paint_game(enabled)  # optimistic; the result event reverts on failure
+
+    def _refresh_battery(self) -> None:
+        if self.busy or not self.connected:
+            return
+        self.core.query_battery()
+        self._set_last_action("Battery refresh requested")
 
     def _poll_events(self) -> None:
         try:
@@ -236,11 +363,16 @@ class App(tk.Tk):
         if kind == "conn":
             connected, port, error = data
             self.connected = connected
+            self._set_busy(False)
             self.connect_btn["text"] = "DISCONNECT" if connected else "CONNECT"
-            self.hint["text"] = f"Connection failed: {error}" if error else " "
-            if connected:
+            if error:
+                self._set_last_action(f"Connection failed: {error}", ok=False)
+            elif connected:
+                self._set_last_action(f"Connected to {port}")
                 self.config["last_port"] = port
                 save_config(config_path(), self.config)
+            else:
+                self._set_last_action(f"Disconnected from {port}")
         elif kind == "state":
             game, anc = data
             if game is not None:
@@ -259,14 +391,18 @@ class App(tk.Tk):
         elif kind == "ports":
             (ports,) = data
             self._apply_ports(ports, self._ports_initial)
+        elif kind == "log":
+            level, message = data
+            self._append_log(level, message)
         elif kind == "result":
             action, ok, detail = data
-            if not ok:
-                self.hint["text"] = f"{detail} not confirmed"
-                if action == "GAME_MODE":
-                    self._paint_game(not self.game_on)
+            self._set_busy(False)
+            if ok:
+                self._set_last_action(detail)
             else:
-                self.hint["text"] = " "
+                self._set_last_action(f"{detail} not confirmed", ok=False)
+                if action == "GAME_MODE":
+                    self._paint_game(not self.game_on)  # undo the optimistic flip
 
     def _paint_game(self, enabled: bool) -> None:
         self.game_on = enabled
