@@ -7,7 +7,7 @@ import re
 import time
 import queue
 import threading
-from typing import Optional, Callable, Dict, Any, List
+from typing import Optional, Callable, Dict, Any, List, Tuple
 import serial
 import serial.tools.list_ports
 
@@ -98,6 +98,73 @@ def make_packet(command: int, transfer_id: int, payload: bytes) -> bytes:
         + payload
     )
     return wrap_oppo_v1(inner)
+
+
+def parse_tl_frames(data: bytes) -> List[Tuple[int, int, bytes]]:
+    """
+    Split raw serial bytes into inner Realme TL frames.
+
+    Each OPPOv1 frame is:
+        AA | varint length | flags | reserved | inner
+    and each inner packet is:
+        command (2 LE) | transfer ID | payload length (2 LE) | payload
+    Noise and truncated frames are skipped, so a battery notification that
+    arrives next to a command ack still yields both frames.
+    """
+    frames: List[Tuple[int, int, bytes]] = []
+    i = 0
+    while i < len(data):
+        if data[i] != 0xAA:
+            i += 1
+            continue
+
+        # Decode the 7-bit variable-length frame length.
+        frame_length = 0
+        shift = 0
+        j = i + 1
+        while j < len(data):
+            byte = data[j]
+            j += 1
+            frame_length |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                break
+        else:
+            break  # no complete length: nothing after this can parse
+
+        # The whole OPPOv1 frame (flags, reserved, inner) must be present.
+        if frame_length < 2 or j + frame_length > len(data):
+            i += 1
+            continue
+        # Only single frames (flags 0x00) carry a plain TL packet.
+        if data[j] != 0x00:
+            i += 1
+            continue
+        inner = j + 2
+
+        # 5-byte TL header: command(2), transfer ID(1), payload length(2).
+        if inner + 5 > len(data):
+            i += 1
+            continue
+        command = int.from_bytes(data[inner:inner + 2], "little")
+        transfer_id = data[inner + 2]
+        payload_len = int.from_bytes(data[inner + 3:inner + 5], "little")
+        end = inner + 5 + payload_len
+        if end > len(data):
+            i += 1
+            continue
+
+        frames.append((command, transfer_id, data[inner + 5:end]))
+        i = end
+    return frames
+
+
+def find_response(data: bytes, command: int, transfer_id: int) -> Optional[bytes]:
+    """Payload of the first frame answering ``command`` with ``transfer_id``."""
+    for frame_command, frame_transfer_id, payload in parse_tl_frames(data):
+        if frame_command == command and frame_transfer_id == transfer_id:
+            return payload
+    return None
 
 
 # ============================================================
@@ -399,6 +466,8 @@ class BudsController:
     RESPONSE_IDLE_SETTLE = 0.12
     # Slice length used while polling the port inside _read_response().
     RESPONSE_POLL_SLICE = 0.05
+    # Deadline for the response frame that matches a command we sent.
+    RESPONSE_TIMEOUT = 1.5
 
     def _read_response(self, timeout: float = 1.5) -> bytes:
         """
@@ -444,14 +513,37 @@ class BudsController:
             self._parse_battery_packet(res)
         return res
 
+    def _await_response(self, expected: int, tid: int, timeout: float, desc: str) -> Optional[bytes]:
+        """
+        Read until a frame answering ``expected`` with transfer id ``tid``
+        arrives, or ``timeout`` expires. Returns the matching payload.
+
+        Stale acks for earlier commands and battery notifications are kept
+        out of the match (battery frames are still parsed by _read_response).
+        """
+        deadline = time.time() + timeout
+        data = b""
+        while time.time() < deadline:
+            chunk = self._read_response(timeout=deadline - time.time())
+            if not chunk:
+                break
+            data += chunk
+            self.log("RX", f"[{desc}] {chunk.hex(' ').upper()}", chunk)
+            match = find_response(data, expected, tid)
+            if match is not None:
+                return match
+        return None
+
     def _send_tl_command(self, command: int, payload: bytes, desc: str) -> Optional[bytes]:
         if not self.is_connected or not self._serial:
             self.log("ERROR", f"Cannot send '{desc}': Not connected to any COM port.")
             return None
 
+        tid = self._transfer_id & 0xFF
+        expected = command | 0x8000
         packet = make_packet(
             command=command,
-            transfer_id=self._transfer_id,
+            transfer_id=tid,
             payload=payload,
         )
 
@@ -471,14 +563,10 @@ class BudsController:
             # write attempt, whether or not a response came back.
             self._transfer_id = (self._transfer_id + 1) & 0xFF
 
-        response = self._read_response()
-        if response:
-            hex_rx = response.hex(" ").upper()
-            self.log("RX", f"[{desc}] {hex_rx}", response)
-            return response
-        else:
-            self.log("WARN", f"[{desc}] No response received within timeout.")
-            return None
+        match = self._await_response(expected, tid, self.RESPONSE_TIMEOUT, desc)
+        if match is None:
+            self.log("WARN", f"[{desc}] response did not match request")
+        return match
 
     def _do_set_game_mode(self, enabled: bool) -> None:
         desc = f"Game Mode {'ON' if enabled else 'OFF'}"
@@ -533,9 +621,11 @@ class BudsController:
         finally:
             self._transfer_id = (self._transfer_id + 1) & 0xFF
 
-        resp = self._read_response(timeout=1.2)
-        if resp:
-            self.log("RX", f"[Battery Query] {resp.hex(' ').upper()}", resp)
+        # Match the ack (0x8106) to the seq actually sent; battery reports
+        # that arrive along the way are still parsed by _read_response().
+        match = self._await_response(0x8106, seq, 1.2, "Battery Query")
+        if match is None:
+            self.log("WARN", "[Battery Query] response did not match request")
 
     def _parse_battery_packet(self, data: bytes) -> None:
         # Official layout (realme Link CommandUtil.d + BatteryInfo):
