@@ -1,12 +1,15 @@
 package com.example.realmebuds.ui.main
 
 import android.app.Application
+import android.content.Context
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.realmebuds.bluetooth.BluetoothController
 import com.example.realmebuds.bluetooth.BluetoothDeviceItem
 import com.example.realmebuds.bluetooth.ConnectionState
 import com.example.realmebuds.bluetooth.LogEntry
+import com.example.realmebuds.bluetooth.ReconnectPolicy
 import com.example.realmebuds.protocol.RealmeProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,9 @@ private sealed interface PendingCommand {
 class MainScreenViewModel(application: Application) : AndroidViewModel(application) {
 
     val bluetoothController = BluetoothController(application.applicationContext)
+
+    /** Survives restarts: the last device the user connected to. */
+    private val prefs = application.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     val connectionState: StateFlow<ConnectionState> = bluetoothController.connectionState
     val activeAncMode: StateFlow<RealmeProtocol.AncMode?> = bluetoothController.activeAncMode
@@ -84,6 +90,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     private var commandTimeoutJob: Job? = null
 
+    /** The bounded auto-reconnect loop, if one is running. */
+    private var reconnectJob: Job? = null
+
     // Dialog sheets visibility
     private val _showDeviceDialog = MutableStateFlow(false)
     val showDeviceDialog: StateFlow<Boolean> = _showDeviceDialog.asStateFlow()
@@ -96,6 +105,18 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         refreshDevices()
+
+        // Remembered device: retry it in the background, bounded by
+        // ReconnectPolicy, as long as it is still bonded.
+        val lastAddress = prefs.getString(KEY_LAST_ADDRESS, null)
+        if (lastAddress != null) {
+            viewModelScope.launch {
+                val bonded = withContext(Dispatchers.IO) {
+                    bluetoothController.getPairedDevices().any { it.address == lastAddress }
+                }
+                if (bonded) startAutoReconnect(lastAddress)
+            }
+        }
 
         viewModelScope.launch {
             connectionState.collect { state ->
@@ -149,12 +170,15 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun toggleConnection() {
+        // A manual connect/disconnect wins over the auto-retry loop.
+        reconnectJob?.cancel()
         val current = connectionState.value
         if (current is ConnectionState.Connected || current is ConnectionState.Connecting) {
             bluetoothController.disconnect()
         } else {
             val target = selectedDevice.value
             if (target != null) {
+                rememberDevice(target.address)
                 bluetoothController.connect(target.address)
             } else {
                 _showDeviceDialog.value = true
@@ -163,9 +187,40 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun connectTo(device: BluetoothDeviceItem) {
+        reconnectJob?.cancel()
         _selectedDevice.value = device
+        rememberDevice(device.address)
         bluetoothController.connect(device.address)
         _showDeviceDialog.value = false
+    }
+
+    /**
+     * Retries [address] with backoff until it connects or the 60 s budget is
+     * spent (see [ReconnectPolicy]). Cancelled by any manual connect or
+     * disconnect.
+     */
+    fun startAutoReconnect(address: String) {
+        reconnectJob?.cancel()
+        val current = connectionState.value
+        // A manual attempt started in the meantime wins over the remembered device.
+        if (current is ConnectionState.Connected || current is ConnectionState.Connecting) return
+        reconnectJob = viewModelScope.launch {
+            var lastDelay = 0L
+            val start = SystemClock.elapsedRealtime()
+            while (true) {
+                val job = bluetoothController.connect(address)
+                job.join()
+                if (connectionState.value is ConnectionState.Connected) return@launch
+                val d = ReconnectPolicy.nextRetryDelay(SystemClock.elapsedRealtime() - start, lastDelay) ?: return@launch
+                lastDelay = d
+                delay(d)
+            }
+        }
+    }
+
+    /** Remembers the target so the next launch can reconnect to it. */
+    private fun rememberDevice(address: String) {
+        prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
     }
 
     /** Re-reads the battery levels of the connected earbuds / case. */
@@ -234,5 +289,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     private companion object {
         /** Fallback clear for a command the earbuds never confirm. */
         const val COMMAND_TIMEOUT_MS = 2_500L
+
+        /** SharedPreferences key holding the last connected device address. */
+        const val KEY_LAST_ADDRESS = "last_address"
     }
 }

@@ -93,16 +93,22 @@ fun MainScreen(
     val isConnected = connectionState is ConnectionState.Connected
     val isConnecting = connectionState is ConnectionState.Connecting
 
-    // Bluetooth permissions (required before any device access).
-    val requiredPermissions = remember { requiredBluetoothPermissions() }
+    // Bluetooth (required before any device access) plus POST_NOTIFICATIONS
+    // for the low-battery notification on Android 13+.
+    val requiredPermissions = remember { requiredRuntimePermissions() }
     var permissionsGranted by remember { mutableStateOf(hasBluetoothPermissions(context)) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        permissionsGranted = results.values.all { it }
+    ) { _ ->
+        // Only Bluetooth gates the UI; a denied notification permission just
+        // disables the low-battery notification.
+        permissionsGranted = hasBluetoothPermissions(context)
     }
     LaunchedEffect(Unit) {
-        if (!permissionsGranted) permissionLauncher.launch(requiredPermissions)
+        val missing = requiredPermissions.filterNot {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
     }
     LaunchedEffect(permissionsGranted) {
         // First composition with permission, or back from the settings screen.
@@ -455,6 +461,18 @@ private fun logLevelColor(level: String, colors: ColorScheme): Color = when (lev
     "ERROR" -> colors.secondary
     else -> colors.surfaceVariant
 }
+
+/**
+ * Runtime permissions to request up front: the Bluetooth set this Android
+ * version needs, plus POST_NOTIFICATIONS on Android 13+ for the low-battery
+ * notification.
+ */
+private fun requiredRuntimePermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        requiredBluetoothPermissions() + Manifest.permission.POST_NOTIFICATIONS
+    } else {
+        requiredBluetoothPermissions()
+    }
 
 /**
  * Runtime Bluetooth permissions this Android version needs: the split

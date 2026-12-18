@@ -76,6 +76,12 @@ class BluetoothController(private val context: Context) {
         /** Return once the stream has been quiet for this long. */
         const val RESPONSE_IDLE_MS = 120L
 
+        /** Low-battery notification threshold (percent). */
+        const val LOW_BATTERY_PCT = 20
+
+        /** A device re-arms the notification once it recovers to this. */
+        const val LOW_BATTERY_REARM_PCT = 25
+
         /** Battery poll interval while connected. */
         const val BATTERY_POLL_INTERVAL_MS = 8_000L
 
@@ -163,6 +169,15 @@ class BluetoothController(private val context: Context) {
      * [ioMutex] like every other transaction-side field.
      */
     private var batteryState = RealmeProtocol.BatteryState(null, null, null, false, false, false)
+
+    /**
+     * Per-device latch for the low-battery notification: disarmed when a
+     * device drops below [LOW_BATTERY_PCT], re-armed after it recovers to
+     * [LOW_BATTERY_REARM_PCT]. Guarded by [ioMutex] like [batteryState].
+     */
+    private val lowBatteryArmed = mutableMapOf("left" to true, "right" to true, "case" to true)
+
+    private val notificationHelper = NotificationHelper(context)
 
     private var batteryPollJob: Job? = null
 
@@ -754,5 +769,27 @@ class BluetoothController(private val context: Context) {
         _batteryChargingCase.value = batteryState.chargingCase
         val caseStr = if ((batteryState.case ?: 0) > 0) "${batteryState.case}%" else "--"
         log("BATTERY", "🎧 L: ${batteryState.left ?: "--"}% | 🎧 R: ${batteryState.right ?: "--"}% | 🔋 Case: $caseStr")
+        checkLowBattery()
+    }
+
+    /**
+     * One notification per device on crossing below [LOW_BATTERY_PCT]%;
+     * re-armed only after recovering to [LOW_BATTERY_REARM_PCT]%. Mirrors the
+     * Windows app's `_check_low_battery`.
+     */
+    private fun checkLowBattery() {
+        checkLowBattery("left", "Left earbud", batteryState.left)
+        checkLowBattery("right", "Right earbud", batteryState.right)
+        checkLowBattery("case", "Case", batteryState.case)
+    }
+
+    private fun checkLowBattery(key: String, name: String, pct: Int?) {
+        if (pct == null) return
+        if (pct < LOW_BATTERY_PCT && lowBatteryArmed[key] == true) {
+            lowBatteryArmed[key] = false
+            notificationHelper.showLowBattery(name, pct)
+        } else if (pct >= LOW_BATTERY_REARM_PCT) {
+            lowBatteryArmed[key] = true
+        }
     }
 }
