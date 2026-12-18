@@ -12,6 +12,7 @@ import queue
 import sys
 import tkinter as tk
 
+from t200x_config import config_path, load_config, save_config
 from t200x_core import (
     ANC_MODES,
     BudsController,
@@ -68,6 +69,7 @@ class App(tk.Tk):
         self.ports: list[dict] = []
         self.connected = False
         self.game_on = False
+        self.config = load_config(config_path())
 
         self.core.on_connection_change = lambda c, p, e: self.events.put(("conn", c, p, e))
         self.core.on_state_change = lambda g, a: self.events.put(("state", g, a))
@@ -177,7 +179,7 @@ class App(tk.Tk):
         menu.delete(0, "end")
         for label in labels:
             menu.add_command(label=label, command=lambda l=label: self.port_var.set(l))
-        preferred = pick_default_port(self.ports)
+        preferred = pick_default_port(self.ports, self.config.get("last_port", ""))
         chosen = next((format_port_label(p) for p in self.ports if p["device"] == preferred), labels[0])
         self.port_var.set(chosen)
         if initial and not self.ports:
@@ -216,6 +218,9 @@ class App(tk.Tk):
             self.connected = connected
             self.connect_btn["text"] = "DISCONNECT" if connected else "CONNECT"
             self.hint["text"] = f"Connection failed: {error}" if error else " "
+            if connected:
+                self.config["last_port"] = port
+                save_config(config_path(), self.config)
         elif kind == "state":
             game, anc = data
             if game is not None:
@@ -250,6 +255,7 @@ class App(tk.Tk):
                 button.configure(bg=BG, fg=FG)
 
     def _on_close(self) -> None:
+        save_config(config_path(), self.config)
         self.core.close()
         self.destroy()
 

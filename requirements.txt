@@ -5,3 +5,6 @@ customtkinter
 
 # Build (PyInstaller one-file Windows executable)
 pyinstaller
+
+# Tests
+pytest
