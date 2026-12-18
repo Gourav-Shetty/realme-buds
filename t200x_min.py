@@ -10,6 +10,7 @@ import ctypes
 import os
 import queue
 import sys
+import threading
 import tkinter as tk
 
 from t200x_config import config_path, load_config, save_config
@@ -67,6 +68,7 @@ class App(tk.Tk):
         self.core = BudsController()
         self.events: queue.Queue = queue.Queue()
         self.ports: list[dict] = []
+        self._ports_initial = False
         self.connected = False
         self.game_on = False
         self.config = load_config(config_path())
@@ -182,7 +184,16 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- helpers
     def _refresh_ports(self, initial: bool = False) -> None:
-        self.ports = get_available_ports()
+        """Scan for COM ports on a background thread; the UI never waits for it."""
+        self._ports_initial = initial
+
+        def _scan() -> None:
+            self.events.put(("ports", get_available_ports()))
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _apply_ports(self, ports: list[dict], initial: bool = False) -> None:
+        self.ports = ports
         labels = [format_port_label(p) for p in self.ports] or ["no ports"]
         menu = self.port_menu["menu"]
         menu.delete(0, "end")
@@ -245,6 +256,9 @@ class App(tk.Tk):
             ):
                 self.charging[key] = charging
                 self.battery_dots[key]["text"] = "•" if charging else ""
+        elif kind == "ports":
+            (ports,) = data
+            self._apply_ports(ports, self._ports_initial)
         elif kind == "result":
             action, ok, detail = data
             if not ok:

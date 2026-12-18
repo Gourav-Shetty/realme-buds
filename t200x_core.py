@@ -504,11 +504,16 @@ class BudsController:
             self._port = port
             self._baud = baud
 
-            # Drain initial startup/connection noise
-            time.sleep(0.6)
-            while True:
-                discard = ser.read(4096)
-                if not discard:
+            # Drain initial startup/connection noise with a quiet-window loop:
+            # stop once the line has been quiet for 150 ms, 0.8 s at most.
+            deadline = time.time() + 0.8
+            last_data = time.time()
+            while time.time() < deadline:
+                chunk = ser.read(4096)
+                now = time.time()
+                if chunk:
+                    last_data = now
+                elif now - last_data >= 0.15:
                     break
 
             self.log("INFO", f"Connected to {port} successfully.")
