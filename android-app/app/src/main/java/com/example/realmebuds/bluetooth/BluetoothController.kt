@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.os.SystemClock
 import com.example.realmebuds.protocol.RealmeProtocol
 import com.example.realmebuds.protocol.RealmeProtocol.toHexString
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +32,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Longest single wait on the stream reader's queue; bounds how late an
+ * end-of-stream is noticed. The wait itself is blocking, not a poll.
+ */
+private const val WAIT_SLICE_MS = 100L
 
 data class BluetoothDeviceItem(
     val name: String,
@@ -67,6 +77,12 @@ class BluetoothController(private val context: Context) {
 
         /** Battery poll interval while connected. */
         const val BATTERY_POLL_INTERVAL_MS = 8_000L
+
+        /** Startup drain: stop after this much silence... */
+        const val DRAIN_IDLE_MS = 100L
+
+        /** ...or after this much time in total, whichever comes first. */
+        const val DRAIN_TOTAL_MS = 500L
     }
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -88,9 +104,22 @@ class BluetoothController(private val context: Context) {
      */
     private val ioMutex = Mutex()
 
+    /**
+     * The live RFCOMM socket. Volatile because [disconnect] and [shutdown]
+     * close it from another thread to unblock a wedged read or write.
+     */
+    @Volatile
     private var socket: BluetoothSocket? = null
     private var outputStream: OutputStream? = null
     private var inputStream: InputStream? = null
+
+    /**
+     * Blocking reader for [inputStream] (see [StreamReader]). Replaced on
+     * every connect and cleared by [disconnectInternal]; volatile because
+     * [disconnect] and the reader thread itself look at it outside [ioMutex].
+     */
+    @Volatile
+    private var streamReader: StreamReader? = null
 
     /**
      * Monotonic 0..255 transfer id. The *current* value goes into the packet,
@@ -135,6 +164,13 @@ class BluetoothController(private val context: Context) {
     private var batteryState = RealmeProtocol.BatteryState(null, null, null, false, false, false)
 
     private var batteryPollJob: Job? = null
+
+    /**
+     * Number of user commands (ANC / game mode) queued or running. The
+     * battery poll backs off while it is non-zero, so a command never has
+     * to queue behind a poll on the shared socket.
+     */
+    private val pendingUserCommands = AtomicInteger(0)
 
     private val _logEntries = MutableStateFlow<List<LogEntry>>(emptyList())
     val logEntries: StateFlow<List<LogEntry>> = _logEntries.asStateFlow()
@@ -252,14 +288,18 @@ class BluetoothController(private val context: Context) {
                     closeQuietly(newSocket)
                     false
                 } else {
+                    val stream = newSocket.inputStream
                     outputStream = newSocket.outputStream
-                    inputStream = newSocket.inputStream
+                    inputStream = stream
+                    // The only reader of the stream: blocking reads run on
+                    // its thread so transactions can bound their waits
+                    // without polling available().
+                    streamReader = StreamReader(stream, ::onStreamEnded).also { it.start() }
 
                     _connectionState.value = ConnectionState.Connected(deviceName, address)
                     log("INFO", "Connected to $deviceName successfully!")
 
                     // Drain initial startup bytes
-                    delay(400)
                     drainStartupTraffic()
                     true
                 }
@@ -317,9 +357,13 @@ class BluetoothController(private val context: Context) {
     }
 
     fun disconnect() {
+        // Mark the reader's end as expected, then close first: this unblocks
+        // a wedged read or write, so the teardown below is never stuck
+        // waiting on ioMutex. disconnectInternal() closes again harmlessly
+        // and resets all state.
+        streamReader?.stop()
+        closeQuietly(socket)
         scope.launch {
-            // Waits for any in-flight write+read to finish first (bounded by
-            // the response timeout), so the socket is never closed mid-write.
             ioMutex.withLock { disconnectInternal(silent = false) }
         }
     }
@@ -340,6 +384,9 @@ class BluetoothController(private val context: Context) {
     private fun disconnectInternal(silent: Boolean = false) {
         batteryPollJob?.cancel()
         batteryPollJob = null
+
+        streamReader?.stop()
+        streamReader = null
 
         try {
             outputStream?.close()
@@ -373,14 +420,13 @@ class BluetoothController(private val context: Context) {
         } catch (ignored: Exception) {}
     }
 
+    /**
+     * Drains unsolicited startup bytes after connecting: discards data until
+     * the stream has been quiet for [DRAIN_IDLE_MS] or [DRAIN_TOTAL_MS]
+     * elapsed. Runs while holding ioMutex, like every other read.
+     */
     private fun drainStartupTraffic() {
-        try {
-            val stream = inputStream ?: return
-            val buffer = ByteArray(2048)
-            while (stream.available() > 0) {
-                stream.read(buffer)
-            }
-        } catch (ignored: Exception) {}
+        streamReader?.drain(DRAIN_IDLE_MS, DRAIN_TOTAL_MS)
     }
 
     /**
@@ -388,75 +434,166 @@ class BluetoothController(private val context: Context) {
      * * wait up to [timeoutMs] for the first byte,
      * * then return once [idleMs] pass with no new data.
      *
-     * Polling every 20 ms keeps this a plain blocking call (no selector
-     * needed); the deadline guarantees it can never spin forever.
+     * The blocking read itself runs on [StreamReader]; this only waits for
+     * its chunks, so there is no `available()` polling. The deadline
+     * guarantees it can never block forever.
      *
-     * @return the bytes read, or an empty array for a null/closed stream or a
-     * read error (already logged).
+     * @return the bytes read, or an empty array when not connected or the
+     * stream has ended.
      */
     private fun readResponse(
-        stream: InputStream?,
         timeoutMs: Long = RESPONSE_TIMEOUT_MS,
         idleMs: Long = RESPONSE_IDLE_MS
-    ): ByteArray {
-        if (stream == null) return ByteArray(0)
-        val out = ByteArrayOutputStream()
-        val buffer = ByteArray(1024)
-        val start = System.currentTimeMillis()
-        var lastByteAt = start
-        var receivedAny = false
+    ): ByteArray = streamReader?.readResponse(timeoutMs, idleMs) ?: ByteArray(0)
 
-        while (System.currentTimeMillis() - start < timeoutMs) {
-            try {
-                val avail = stream.available()
-                if (avail > 0) {
-                    val read = stream.read(buffer, 0, minOf(avail, buffer.size))
-                    if (read > 0) {
-                        out.write(buffer, 0, read)
-                        receivedAny = true
-                        lastByteAt = System.currentTimeMillis()
-                        continue
-                    }
+    /**
+     * Handles a [StreamReader] ending on its own (link lost or peer closed):
+     * tears the session down if that reader is still the live one, since a
+     * reconnect may already have replaced it.
+     */
+    private fun onStreamEnded(reader: StreamReader, error: IOException?) {
+        if (error != null) {
+            log("ERROR", "Read error: ${error.message ?: "I/O error"}")
+        } else {
+            log("WARN", "Connection closed by the device")
+        }
+        scope.launch {
+            ioMutex.withLock {
+                if (streamReader === reader) {
+                    disconnectInternal(silent = false)
                 }
-                // First byte: keep waiting until the overall timeout elapses.
-                // Afterwards: return as soon as the stream has been quiet.
-                if (receivedAny && System.currentTimeMillis() - lastByteAt >= idleMs) {
-                    break
-                }
-                Thread.sleep(20)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                break
-            } catch (e: IOException) {
-                log("ERROR", "Read error: ${e.message ?: "I/O error"}")
-                break
             }
         }
-        return out.toByteArray()
+    }
+
+    /**
+     * The only reader of the RFCOMM stream.
+     *
+     * The public [BluetoothSocket] API exposes no read timeout, so a
+     * blocking `read()` on a transaction thread could wait forever while
+     * holding [ioMutex]. This daemon thread performs the blocking reads
+     * instead and hands every chunk to transactions through [chunks];
+     * [readResponse] and [drain] keep their timeout/idle semantics by
+     * waiting on that queue instead of polling `available()`.
+     */
+    private class StreamReader(
+        private val stream: InputStream,
+        private val onEnded: (StreamReader, IOException?) -> Unit
+    ) {
+        private val chunks = LinkedBlockingQueue<ByteArray>()
+
+        @Volatile
+        private var ended = false
+
+        @Volatile
+        private var stopping = false
+
+        private val thread = Thread {
+            val buffer = ByteArray(1024)
+            var error: IOException? = null
+            try {
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) chunks.offer(buffer.copyOf(read))
+                }
+            } catch (e: IOException) {
+                error = e
+            } finally {
+                ended = true
+                if (!stopping) onEnded(this, error)
+            }
+        }
+
+        fun start() {
+            thread.isDaemon = true
+            thread.name = "realmebuds-stream-reader"
+            thread.start()
+        }
+
+        /** Marks the end as expected (disconnect); no link-loss report. */
+        fun stop() {
+            stopping = true
+            thread.interrupt()
+        }
+
+        /**
+         * Waits up to [timeoutMs] for the first byte, then returns once
+         * [idleMs] pass with no new data (or the stream ends).
+         */
+        fun readResponse(timeoutMs: Long, idleMs: Long): ByteArray {
+            val out = ByteArrayOutputStream()
+            val start = SystemClock.elapsedRealtime()
+            var lastByteAt = start
+            var receivedAny = false
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - start >= timeoutMs) break
+                if (receivedAny && now - lastByteAt >= idleMs) break
+                if (ended && chunks.isEmpty()) break
+                val waitMs = if (receivedAny) {
+                    minOf(timeoutMs - (now - start), idleMs - (now - lastByteAt))
+                } else {
+                    timeoutMs - (now - start)
+                }
+                val chunk = chunks.poll(waitMs.coerceIn(1, WAIT_SLICE_MS), TimeUnit.MILLISECONDS)
+                    ?: continue
+                out.write(chunk)
+                receivedAny = true
+                lastByteAt = SystemClock.elapsedRealtime()
+            }
+            return out.toByteArray()
+        }
+
+        /** Discards data until [idleMs] quiet or [totalMs] elapsed. */
+        fun drain(idleMs: Long, totalMs: Long) {
+            val start = SystemClock.elapsedRealtime()
+            var lastByteAt = start
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - start >= totalMs || now - lastByteAt >= idleMs || ended) break
+                val waitMs = minOf(totalMs - (now - start), idleMs - (now - lastByteAt))
+                if (chunks.poll(waitMs.coerceIn(1, WAIT_SLICE_MS), TimeUnit.MILLISECONDS) != null) {
+                    lastByteAt = SystemClock.elapsedRealtime()
+                }
+            }
+        }
     }
 
     fun setGameMode(enabled: Boolean) {
+        // Counted before launching so the poll backs off immediately, even
+        // before this coroutine gets scheduled.
+        pendingUserCommands.incrementAndGet()
         scope.launch {
-            val desc = "Game Mode ${if (enabled) "ON" else "OFF"}"
-            val resp = executeTransaction(desc, RealmeProtocol.CMD_SWITCH) { id ->
-                RealmeProtocol.makeGameModePacket(enabled, id)
-            }
-            if (resp != null) {
-                _isGameModeOn.value = enabled
-                log("SUCCESS", "$desc confirmed by earbuds!")
+            try {
+                val desc = "Game Mode ${if (enabled) "ON" else "OFF"}"
+                val resp = executeTransaction(desc, RealmeProtocol.CMD_SWITCH) { id ->
+                    RealmeProtocol.makeGameModePacket(enabled, id)
+                }
+                if (resp != null) {
+                    _isGameModeOn.value = enabled
+                    log("SUCCESS", "$desc confirmed by earbuds!")
+                }
+            } finally {
+                pendingUserCommands.decrementAndGet()
             }
         }
     }
 
     fun setAncMode(mode: RealmeProtocol.AncMode) {
+        pendingUserCommands.incrementAndGet()
         scope.launch {
-            val desc = "ANC: ${mode.displayName}"
-            val resp = executeTransaction(desc, RealmeProtocol.CMD_NOISE) { id ->
-                RealmeProtocol.makeAncPacket(mode.value, id)
-            }
-            if (resp != null) {
-                _activeAncMode.value = mode
-                log("SUCCESS", "${mode.displayName} confirmed by earbuds!")
+            try {
+                val desc = "ANC: ${mode.displayName}"
+                val resp = executeTransaction(desc, RealmeProtocol.CMD_NOISE) { id ->
+                    RealmeProtocol.makeAncPacket(mode.value, id)
+                }
+                if (resp != null) {
+                    _activeAncMode.value = mode
+                    log("SUCCESS", "${mode.displayName} confirmed by earbuds!")
+                }
+            } finally {
+                pendingUserCommands.decrementAndGet()
             }
         }
     }
@@ -472,8 +609,17 @@ class BluetoothController(private val context: Context) {
         batteryPollJob = scope.launch {
             delay(500)
             while (_connectionState.value is ConnectionState.Connected) {
+                // Yield to user commands: they must never queue behind a
+                // poll on the shared socket.
+                if (pendingUserCommands.get() > 0) {
+                    delay(250)
+                    continue
+                }
+                // Fixed cadence: the query time counts towards the interval.
+                val t0 = SystemClock.elapsedRealtime()
                 queryBatteryInternal()
-                delay(BATTERY_POLL_INTERVAL_MS)
+                val elapsed = SystemClock.elapsedRealtime() - t0
+                delay((BATTERY_POLL_INTERVAL_MS - elapsed).coerceAtLeast(0))
             }
         }
     }
@@ -532,7 +678,7 @@ class BluetoothController(private val context: Context) {
     private fun sendPacketInternal(packet: ByteArray, expectedCommand: Int, expectedId: Int): ByteArray? {
         if (_connectionState.value !is ConnectionState.Connected) return null
         val out = outputStream ?: return null
-        val stream = inputStream ?: return null
+        if (streamReader == null) return null
 
         return try {
             try {
@@ -545,7 +691,7 @@ class BluetoothController(private val context: Context) {
                 transferId = (transferId + 1) and 0xFF
             }
 
-            val match = readMatchingResponse(stream, expectedCommand, expectedId)
+            val match = readMatchingResponse(expectedCommand, expectedId)
             if (match == null) {
                 log("WARN", "No response matching the request within timeout.")
             }
@@ -565,11 +711,11 @@ class BluetoothController(private val context: Context) {
      * matching, so a battery notification arriving next to the ack still
      * updates the battery flows.
      */
-    private fun readMatchingResponse(stream: InputStream, expectedCommand: Int, expectedId: Int): ByteArray? {
+    private fun readMatchingResponse(expectedCommand: Int, expectedId: Int): ByteArray? {
         val data = ByteArrayOutputStream()
         val deadline = System.currentTimeMillis() + RESPONSE_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
-            val chunk = readResponse(stream, timeoutMs = deadline - System.currentTimeMillis())
+            val chunk = readResponse(timeoutMs = deadline - System.currentTimeMillis())
             if (chunk.isEmpty()) break
             data.write(chunk)
             log("RX", chunk.toHexString())
