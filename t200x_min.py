@@ -12,6 +12,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 
@@ -23,6 +24,8 @@ from t200x_core import (
     get_available_ports,
     pick_default_port,
 )
+from t200x_reconnect import retry_delays
+from t200x_tray import TrayIcon
 
 # Nothing-style tokens: pure black, white type, red accent, one gray.
 BG = "#000000"
@@ -40,6 +43,12 @@ ANC_BUTTONS = [
     ("Transparency", "transparency"),
     ("Normal", "normal"),
 ]
+
+# Balloon wording for the low-battery alert, one name per battery label.
+BATTERY_NAMES = {"left": "Left earbud", "right": "Right earbud", "case": "Case"}
+
+# Auto-reconnect gives up once the buds have had this long to show up.
+RECONNECT_BUDGET = 60.0
 
 
 def bundle_dir() -> str:
@@ -88,6 +97,12 @@ class App(tk.Tk):
         self.config = load_config(config_path())
         self.log_expanded = bool(self.config.get("show_logs"))
         self.log_lines: collections.deque = collections.deque(maxlen=200)
+        # Auto-reconnect and low-battery alert state, owned by the UI thread.
+        self._reconnect_after_id: str | None = None
+        self._reconnect_start = 0.0
+        self._reconnect_delays = retry_delays()
+        self._low_battery_armed = {"left": True, "right": True, "case": True}
+        self._quitting = False
 
         self.core.on_connection_change = lambda c, p, e: self.events.put(("conn", c, p, e))
         self.core.on_state_change = lambda g, a: self.events.put(("state", g, a))
@@ -95,10 +110,19 @@ class App(tk.Tk):
         self.core.on_command_result = lambda a, ok, d: self.events.put(("result", a, ok, d))
         self.core.on_packet_log = lambda level, msg, raw: self.events.put(("log", level, msg))
 
+        self.tray = TrayIcon(
+            on_show=lambda: self.events.put(("tray", "show")),
+            on_reconnect=lambda: self.events.put(("tray", "reconnect")),
+            on_quit=lambda: self.events.put(("tray", "quit")),
+        )
+        self.tray.start()
+
         self._build()
         self._refresh_ports(initial=True)
         self.after(100, self._poll_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if self.config.get("auto_connect"):
+            self._start_reconnect()
 
     # ---------------------------------------------------------------- widgets
     def _caption(self, parent: tk.Widget, text: str) -> tk.Label:
@@ -285,6 +309,14 @@ class App(tk.Tk):
         stamp = datetime.now().strftime("%H:%M:%S")
         self.status.configure(text=f"{stamp}  {text}", fg=MUTED if ok else RED)
 
+    def _save_config(self) -> None:
+        """Persist settings; a failure is surfaced but never breaks the caller."""
+        path = config_path()
+        try:
+            save_config(path, self.config)
+        except Exception as exc:
+            self._set_last_action(f"Could not save settings to {path}: {exc}", ok=False)
+
     def _append_log(self, level: str, message: str) -> None:
         """Append one core log line and keep the widget at the deque's 200-line cap."""
         self.log_lines.append((level, message))
@@ -306,7 +338,7 @@ class App(tk.Tk):
         self.log_expanded = not self.log_expanded
         self._apply_log_visibility()
         self.config["show_logs"] = self.log_expanded
-        save_config(config_path(), self.config)
+        self._save_config()
 
     def _apply_log_visibility(self) -> None:
         if self.log_expanded:
@@ -319,6 +351,7 @@ class App(tk.Tk):
     def _toggle_connection(self) -> None:
         if self.busy:
             return
+        self._stop_reconnect()  # a manual connect/disconnect wins over auto-retry
         if self.connected:
             self._set_busy(True)
             self.core.disconnect()
@@ -330,6 +363,42 @@ class App(tk.Tk):
                 self.core.connect(port)
             else:
                 self._set_last_action("Select a COM port first.", ok=False)
+
+    # --------------------------------------------------------------- reconnect
+    def _start_reconnect(self) -> None:
+        """Retry the connection for up to 60 s with a 5 s -> 30 s backoff."""
+        if self.connected or self._reconnect_after_id is not None:
+            return
+        self._reconnect_start = time.time()
+        self._reconnect_delays = retry_delays()
+        self._set_last_action("Waiting for the buds...")
+        self._schedule_reconnect()
+
+    def _schedule_reconnect(self) -> None:
+        delay = next(self._reconnect_delays)
+        self._reconnect_after_id = self.after(int(delay * 1000), self._reconnect_tick)
+
+    def _stop_reconnect(self) -> None:
+        if self._reconnect_after_id is not None:
+            self.after_cancel(self._reconnect_after_id)
+            self._reconnect_after_id = None
+
+    def _reconnect_tick(self) -> None:
+        """One retry: rescan, connect if a port is there, give up after 60 s."""
+        self._reconnect_after_id = None
+        if self.connected:
+            return
+        if time.time() - self._reconnect_start > RECONNECT_BUDGET:
+            self._set_last_action("Could not reconnect - is the buds case open?", ok=False)
+            self.tray.notify("realme buds", "Could not reconnect - is the buds case open?")
+            return
+        self._refresh_ports()  # the scan result feeds the next tick
+        port = self._selected_port()
+        if port and not self.busy:
+            self._set_busy(True)
+            self._set_last_action(f"Reconnecting to {port}...")
+            self.core.connect(port)
+        self._schedule_reconnect()
 
     def _send_anc(self, key: str) -> None:
         if self.busy or not self.connected:
@@ -353,11 +422,12 @@ class App(tk.Tk):
 
     def _poll_events(self) -> None:
         try:
-            while True:
+            while not self._quitting:
                 self._handle(*self.events.get_nowait())
         except queue.Empty:
             pass
-        self.after(100, self._poll_events)
+        if not self._quitting:
+            self.after(100, self._poll_events)
 
     def _handle(self, kind: str, *data) -> None:
         if kind == "conn":
@@ -370,7 +440,10 @@ class App(tk.Tk):
             elif connected:
                 self._set_last_action(f"Connected to {port}")
                 self.config["last_port"] = port
-                save_config(config_path(), self.config)
+                self._save_config()
+                if self._reconnect_after_id is not None:
+                    self._stop_reconnect()
+                    self.tray.notify("realme buds", "Reconnected")
             else:
                 self._set_last_action(f"Disconnected from {port}")
         elif kind == "state":
@@ -383,11 +456,20 @@ class App(tk.Tk):
             left, right, case, charging_left, charging_right, charging_case = data
             for key, value in zip(("left", "right", "case"), (left, right, case)):
                 self.battery_labels[key]["text"] = "--" if value is None else str(value)
+                self._check_low_battery(key, value)
             for key, charging in zip(
                 ("left", "right", "case"), (charging_left, charging_right, charging_case)
             ):
                 self.charging[key] = charging
                 self.battery_dots[key]["text"] = "•" if charging else ""
+        elif kind == "tray":
+            (action,) = data
+            if action == "show":
+                self._show_window()
+            elif action == "reconnect":
+                self._start_reconnect()
+            elif action == "quit":
+                self._quit()
         elif kind == "ports":
             (ports,) = data
             self._apply_ports(ports, self._ports_initial)
@@ -412,6 +494,16 @@ class App(tk.Tk):
             bg=RED if enabled else BG,
         )
 
+    def _check_low_battery(self, key: str, value: int | None) -> None:
+        """One balloon per device on crossing below 20%; re-arm at 25%."""
+        if value is None:
+            return
+        if value < 20 and self._low_battery_armed[key]:
+            self._low_battery_armed[key] = False
+            self.tray.notify("realme buds", f"{BATTERY_NAMES[key]} at {value}%")
+        elif value >= 25:
+            self._low_battery_armed[key] = True
+
     def _paint_anc(self, active_key: str) -> None:
         for key, button in self.anc_buttons.items():
             if key == active_key:
@@ -419,8 +511,21 @@ class App(tk.Tk):
             else:
                 button.configure(bg=BG, fg=FG)
 
+    def _show_window(self) -> None:
+        self.deiconify()
+        self.lift()
+
     def _on_close(self) -> None:
-        save_config(config_path(), self.config)
+        if self.config.get("close_to_tray"):
+            self.withdraw()
+            return
+        self._quit()
+
+    def _quit(self) -> None:
+        self._quitting = True
+        self._stop_reconnect()
+        self._save_config()
+        self.tray.stop()
         self.core.close()
         self.destroy()
 
